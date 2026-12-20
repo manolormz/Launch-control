@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Launch Control - controlador GENERICO de flota. Uso: lc-supervisor <fleet_id>
+# Toda la logica de control-plane (store, reconciliar, kill-switch, degrade-safe,
+# bulkhead por workdir, heartbeat) es generica. Lo especifico del proyecto vive en
+# /etc/launch-control/fleets/<fleet_id>.conf (PROJECT,NMAX,MATCH,LAUNCH,PRELOOP).
+set -uo pipefail
+FLEET="${1:?uso: lc-supervisor <fleet_id>}"
+export HOME=/home/atalaya
+LCDIR=/etc/launch-control
+CONF="$LCDIR/fleets/$FLEET.conf"
+[ -f "$CONF" ] || { echo "falta conf: $CONF" >&2; exit 1; }
+PROJECT="$FLEET"; NMAX=4; MATCH=""; LAUNCH=""; PRELOOP=""; MAX_AGENT_MIN=0
+LOG="/var/log/lc/$FLEET.log"
+# shellcheck disable=SC1090
+. "$CONF"
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || LOG="/tmp/lc-$FLEET.log"
+STORE_URL=""; [ -f "$LCDIR/store.env" ] && STORE_URL="$(grep -E '^STORE_URL=' "$LCDIR/store.env" | head -1 | cut -d= -f2- | tr -d '"')"
+PSQL="$(command -v psql || echo /usr/bin/psql)"
+sq(){ [ -n "$STORE_URL" ] || return 1; timeout 10 "$PSQL" "$STORE_URL" -tAc "$1" 2>/dev/null; }
+hb(){ sq "insert into launch_control.heartbeats(fleet_id,worker_id,status,pid,last_seen) values('$FLEET','supervisor','$1',$$,now()) on conflict (fleet_id,worker_id) do update set status=excluded.status,pid=excluded.pid,last_seen=now()" >/dev/null 2>&1; }
+# cuenta/mata SOLO los codex de ESTE fleet (match por workdir en /proc/*/cmdline) -> bulkhead entre proyectos
+flist(){ local p; [ -n "$MATCH" ] || return 0; for p in $(pgrep -x codex 2>/dev/null); do tr '\0' ' ' </proc/$p/cmdline 2>/dev/null | grep -qF "$MATCH" && echo "$p"; done; }
+cnt(){ flist | grep -c . ; }
+reap(){ local keep=$1; flist | tail -n +$((keep+1)) | xargs -r kill 2>/dev/null; }
+while true; do
+  if [ -f "$LCDIR/STOP" ]; then reap 0; hb stopped_flag; echo "$(date -u +%FT%TZ) STOP -> reap" >> "$LOG"; sleep 10; continve; fi
+  [ -n "$PRELOOP" ] && [ -x "$PRELOOP" ] && "$PRELOOP" >/dev/null 2>&1
+  # watchdog TTL: matar agentes de ESTE fleet que excedan MAX_AGENT_MIN sin terminar
+  if [ "${MAX_AGENT_MIN:-0}" -gt 0 ]; then
+    for p in $(flist); do
+      el="$(ps -o etimes= -p "$p" 2>/dev/null | tr -d ' ')"
+      [ -n "$el" ] && [ "$el" -gt $((MAX_AGENT_MIN*60)) ] && {
+        kill "$p" 2>/dev/null
+        sq "insert into launch_control.alerts(severity,fleet_id,kind,message) values('warn','$FLEET','agent_ttl','agente pid=$p excedio ${MAX_AGENT_MIN}min (${el}s), terminado')" >/dev/null
+        echo "$(date -u +%FT%TZ) TTL kill pid=$p elapsed=${el}s" >> "$LOG"; }
+    done
+  fi
+  st="$(sq "select coalesce(f.desired_n,0)||'|'||coalesce(f.health_cap,f.max_n)||'|'||f.enabled||'|'||coalesce((select bool_or(kill) from launch_control.flags where kill and scope in ('global','project:$PROJECT')),false) from launch_control.fleets f where f.fleet_id='$FLEET'")"
+  run="$(cnt)"
+  if [ -z "$st" ]; then eff=$run; [ "$NMAX" -lt "$eff" ] && eff=$NMAX; src=hold; else
+    N="${st%%|*}"; r="${st#*|}"; cap="${r%%|*}"; r="${r#*|}"; en="${r%%|*}"; kl="${r#*|}"
+    case "$N" in (*[!0-9]*|'') N=0;; esac; case "$cap" in (*[!0-9]*|'') cap=$NMAX;; esac
+    eff=$N; [ "$cap" -lt "$eff" ] && eff=$cap; [ "$NMAX" -lt "$eff" ] && eff=$NMAX
+    case "$kl" in t|true|yes|1|on) eff=0;; esac; case "$en" in f|false|no|0|off) eff=0;; esac; src=store
+  fi
+  if [ "$run" -gt "$eff" ]; then reap "$eff"; run="$(cnt)"; fi
+  while [ "$run" -lt "$eff" ]; do "$LAUNCH" "$FLEET" || break; sleep 3; run="$(cnt)"; done
+  hb "eff=$eff run=$(cnt) src=$src"
+  echo "$(date -u +%FT%TZ) eff=$eff run=$(cnt) src=$src" >> "$LOG"
+  sleep 60
+done

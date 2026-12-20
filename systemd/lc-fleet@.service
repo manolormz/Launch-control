@@ -1,0 +1,17 @@
+_Unit]
+Description=Launch Control fleet %i (controlador generico)
+After=network-online.target atalaya-tunel-mx.service
+[Service]
+Type=simple
+User=atalaya
+Group=atalaya
+ExecStart=/usr/local/bin/lc-supervisor %i
+Restart=always
+RestartSec=5
+KillMode=mixed
+MemoryMax=4G
+MemoryHigh=3G
+CPUQuota=400%
+TasksMax=400
+[Install]
+WantedBy=multi-user.target
