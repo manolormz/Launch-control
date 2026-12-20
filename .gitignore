@@ -1,0 +1,10 @@
+# Nunca commitear secretos ni estado local
+*.env
+!*.env.example
+store.env
+telegram.env
+agent.env
+*.log
+STOP
+__pycache__/
+*.pyc

@@ -1,0 +1,18 @@
+[Unit]
+Description=Launch Control - bot de Telegram (control plane bidireccional)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=atalaya
+Group=atalaya
+EnvironmentFile=/etc/launch-control/store.env
+EnvironmentFile=/etc/launch-control/telegram.env
+ExecStart=/usr/bin/python3 /opt/launch-control/bot/lc_bot.py
+Restart=always
+RestartSec=5
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
