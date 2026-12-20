@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Launch Control — janitor de disco. Corre por timer (cada hora). Mantiene el disco sano
+# y ALERTA por el bot de Telegram si se pasa de umbral. Borra SOLO regenerable:
+# sesiones viejas de codex, cachés, worktrees viejos. NUNCA auth, credenciales,
+# poly-data (investigación), repos base ni las sqlite de estado de codex.
+set -uo pipefail
+export HOME=/home/atalaya
+LCDIR=/etc/launch-control
+STORE="$(grep -E '^STORE_URL=' "$LCDIR/store.env" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"')"
+PSQL="$(command -v psql || echo /usr/bin/psql)"
+LOG=/var/log/lc/janitor.log; mkdir -p "$(dirname "$LOG")" 2>/dev/null || LOG=/tmp/lc-janitor.log
+
+alert(){ [ -n "$STORE" ] && timeout 10 "$PSQL" "$STORE" -tAc \
+  "insert into launch_control.alerts(severity,fleet_id,kind,message) values('$1','janitor','disk','$(echo "$2" | sed "s/'/''/g")')" >/dev/null 2>&1; }
+used(){ df -P / | awk 'NR==2{gsub("%","",$5); print $5}'; }
+
+U0=$(used)
+
+# 1. sesiones de codex de más de 2 días (puro scratch: grabaciones de sesión)
+find "$HOME/.codex/sessions" -type f -mtime +2 -delete 2>/dev/null
+find "$HOME/.codex/sessions" -type d -empty -delete 2>/dev/null
+# 2. cachés regenerables
+rm -rf "$HOME/.cache/"* 2>/dev/null
+# 3. worktrees de más de 6 h en TODAS las flotas + prune de git
+for base in "$HOME"/fleets/*; do
+  [ -d "$base" ] || continue
+  find "$base" -maxdepth 1 -name 'wt-*' -type d -mmin +360 -exec rm -rf {} + 2>/dev/null
+  [ -d "$base/repo/.git" ] && git -C "$base/repo" worktree prune 2>/dev/null
+done
+
+U1=$(used)
+echo "$(date -u +%FT%TZ) janitor: disco ${U0}% -> ${U1}%" >> "$LOG"
+
+# 4. umbrales -> prune agresivo + alerta al bot
+if [ "$U1" -ge 92 ]; then
+  find "$HOME/.codex/sessions" -type f -mtime +0 -delete 2>/dev/null
+  for base in "$HOME"/fleets/*; do
+    [ -d "$base" ] && find "$base" -maxdepth 1 -name 'wt-*' -type d -mmin +120 -exec rm -rf {} + 2>/dev/null
+  done
+  U2=$(used)
+  alert 'critical' "Disco al ${U1}% -> prune agresivo -> ${U2}%. Revisar poly-data o ampliar disco/bajar agentes."
+elif [ "$U1" -ge 85 ]; then
+  alert 'warn' "Disco al ${U1}% tras limpieza. Vigilar; considerar bajar agentes o ampliar disco."
+fi
+exit 0

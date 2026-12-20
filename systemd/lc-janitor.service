@@ -1,0 +1,8 @@
+[Unit]
+Description=Launch Control - janitor de disco (limpia scratch regenerable y alerta por el bot)
+
+[Service]
+Type=oneshot
+User=atalaya
+Group=atalaya
+ExecStart=/usr/local/bin/lc-janitor
