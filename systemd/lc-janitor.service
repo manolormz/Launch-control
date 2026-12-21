@@ -3,6 +3,6 @@ Description=Launch Control - janitor de disco (limpia scratch regenerable y aler
 
 [Service]
 Type=oneshot
-User=atalaya
-Group=atalaya
+# root para poder limpiar también worktrees con archivos owned por root (test-results, etc.)
+User=root
 ExecStart=/usr/local/bin/lc-janitor

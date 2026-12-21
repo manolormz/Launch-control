@@ -38,8 +38,15 @@ git -C "$REPOD" worktree add -q --detach "$wt" "origin/$BRANCH" 2>/dev/null || {
 
 # lanzar UN codex con la misión persistente, en el worktree, a través del proxy MX.
 # GH_TOKEN/GITHUB_TOKEN para que el agente pueda abrir PRs con gh/API.
-setsid env PROXY_URL="$PX" GH_TOKEN="$GHT" GITHUB_TOKEN="$GHT" \
-  "$CODEX" exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check \
-  -c tools.web_search=true -C "$wt" "$(cat "$MISSION")" \
-  </dev/null >"$BASE/logs/$id.log" 2>&1 &
+# Al TERMINAR el agente, su worktree (con node_modules) se borra solo -> el disco
+# se autolimita a los agentes VIVOS, sin acumulación entre ciclos.
+export PX GHT CODEX wt MISSION REPOD BASE id
+setsid bash -c '
+  env PROXY_URL="$PX" GH_TOKEN="$GHT" GITHUB_TOKEN="$GHT" \
+    "$CODEX" exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check \
+    -c tools.web_search=true -C "$wt" "$(cat "$MISSION")" \
+    >"$BASE/logs/$id.log" 2>&1
+  git -C "$REPOD" worktree remove --force "$wt" 2>/dev/null || rm -rf "$wt"
+  git -C "$REPOD" worktree prune 2>/dev/null
+' </dev/null >/dev/null 2>&1 &
 exit 0
