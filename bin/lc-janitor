@@ -31,6 +31,10 @@ done
 U1=$(used)
 echo "$(date -u +%FT%TZ) janitor: disco ${U0}% -> ${U1}%" >> "$LOG"
 
+# claims huérfanos: liberar los 'active' más viejos que 2 h (el agente murió sin marcar done)
+[ -n "$STORE" ] && timeout 10 "$PSQL" "$STORE" -tAc \
+  "update launch_control.claims set status='stale' where status='active' and claimed_at < now() - interval '2 hours'" >/dev/null 2>&1
+
 # 4. umbrales -> prune agresivo + alerta al bot
 if [ "$U1" -ge 92 ]; then
   find "$HOME/.codex/sessions" -type f -mtime +0 -delete 2>/dev/null
