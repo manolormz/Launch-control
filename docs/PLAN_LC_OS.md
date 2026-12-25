@@ -198,3 +198,18 @@ Requisitos obligatorios y cómo se cumplen sin dependencias nuevas:
 | 15 | Tablero después | P4. |
 
 Regla de reporte: ninguna capacidad se declara completa sin prueba; lo no probado se dice expresamente.
+
+## 10. Backlog inmediato tras la revisión de las 13:48 (ChatGPT, 2026-12-25)
+
+| # | Requisito | Estado | Cómo se atiende |
+|---|---|---|---|
+| 1 | Fail closed: sin configuración de seguridad el agente no arranca | Pendiente | El lanzador y el despachador exigen sandbox declarado; el valor por omisión deja de ser "como hoy" y pasa a rechazar. Las flotas actuales se migran una por una con su `.conf`. |
+| 2 | Identidad autenticada por operador | Pendiente, con límite | Con el conector SQL de Supabase todas las IA entran como el mismo usuario de base, así que la base no puede distinguirlas. La identidad real llega con la capa API/MCP y un token por operador. Hasta entonces `p_by` es declarativo y se documenta así. |
+| 3 | Concurrencia real con PostgreSQL y varios despachadores | Pendiente | Postgres 17 desechable en un contenedor local del servidor, solo para pruebas; N despachadores contra la misma cola. |
+| 4 | Contabilidad separada: agente-minutos, tokens y costo | Pendiente | Columnas nuevas por intento (`minutes`, `tokens_in`, `tokens_out`, `cost_usd`); `budgets.tokens_used` conserva su significado actual. |
+| 5 | Un agente que perdió su asignación no altera el resultado ni duplica efectos externos | En curso (vuelta 4) | Token de vallado por intento. Los efectos externos (push, PR) se evitan porque el agente no recibe credenciales: publica el despachador, y solo del intento vigente. |
+| 6 | Despliegue con migración, respaldo, rollback y pruebas posteriores | Pendiente | `deploy/`: script de aplicación, script de reversa (solo objetos nuevos), respaldo previo del esquema y lista de verificación posterior. |
+| 7 | Todo versionado en GitHub, sin secretos | Bloqueado | Requiere autorización del dueño para subir desde el servidor. |
+| 8 | `docs/MISIONES.md` con contratos completos | En curso | Entradas, salidas, estados, errores y ejemplos por función. |
+| 9 | Prueba de independencia de ChatGPT | Después de desplegar | Misión de laboratorio sin intervención de Claude. |
+| 10 | Flotas productivas apagadas hasta validar seguridad | Vigente | |
