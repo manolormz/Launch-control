@@ -1,0 +1,14 @@
+[Unit]
+Description=Launch Control - alertas (deteccion de eventos + webhook) y cierre de historial
+After=network-online.target
+[Service]
+Type=simple
+User=atalaya
+Group=atalaya
+ExecStart=/usr/local/bin/lc-notify
+Restart=always
+RestartSec=10
+MemoryMax=128M
+CPUQuota=15%
+[Install]
+WantedBy=multi-user.target

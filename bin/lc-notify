@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# lc-notify - deteccion de eventos + entrega de alertas (webhook) + cierre de historial.
+set -uo pipefail
+LCDIR=/etc/launch-control
+STORE=$(grep -E '^STORE_URL=' "$LCDIR/store.env" | head -1 | cut -d= -f2- | tr -d '"')
+WEBHOOK=$(grep -E '^WEBHOOK_OPERADOR=' /home/atalaya/atalaya/.env 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"')
+PSQL=$(command -v psql || echo /usr/bin/psql)
+sq(){ timeout 15 "$PSQL" "$STORE" -tAc "$1" 2>/dev/null; }
+esc(){ printf '%s' "$1" | sed "s/'/''/g"; }
+emit(){ local sev="$1" kind="$2" fl="$3" msg; msg="$(esc "$4")"
+  [ -n "$(sq "select 1 from launch_control.alerts where kind='$kind' and coalesce(fleet_id,'')='$fl' and at>now()-interval '30 min' limit 1")" ] && return
+  sq "insert into launch_control.alerts(severity,fleet_id,kind,message) values('$sev','$fl','$kind','$msg')" >/dev/null; }
+while true; do
+  while IFS='|' read -r fl age en; do
+    [ -n "$fl" ] || continve
+    if [ "$en" = "t" ] && { [ -z "$age" ] || [ "$age" -gt 180 ]; }; then emit crit fleet_down "$fl" "flota sin heartbeat (${age:-NULL}s) estando habilitada"; fi
+  done < <(sq "select f.fleet_id,(select extract(epoch from(now()-last_seen))::int from launch_control.heartbeats h where h.fleet_id=f.fleet_id and worker_id='supervisor' order by last_seen desc limit 1),f.enabled from launch_control.fleets f")
+  while IFS='|' read -r proj; do [ -n "$proj" ] && emit crit budget_stop "$proj" "presupuesto excedido: auto-stop del proyecto"; done < <(sq "select project from launch_control.budgets where auto_stop and token_cap>0 and tokens_used>=token_cap")
+  while IFS='|' read -r fl; do [ -n "$fl" ] && emit warn breaker "$fl" "circuit breaker activo (health_cap reducido)"; done < <(sq "select fleet_id from launch_control.fleets where health_cap is not null and health_cap<max_n")
+  if [ -n "$WEBHOOK" ]; then
+    while IFS='|' read -r id sev kind fl msg; do
+      [ -n "$id" ] || continue
+      txt="[Launch Control][$sev] ${fl:-global}/$kind: $msg"
+      body=$(printf '{"text":%s,"content":%s}' "$(printf '%s' "$txt" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')" "$(printf '%s' "$txt" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')")
+      curl -s -m 10 -Y POST -H 'Content-Type: application/json' --data "$body" "$WEBHOOK" >/dev/null 2>&1 && sq "update launch_control.alerts set delivered=true where id=$id" >/dev/null
+    done < <(sq "select id,severity,coalesce(kind,''),coalesce(fleet_id,''),coalesce(message,'') from launch_control.alerts where not delivered order by id limit 20")
+  fi
+  while IFS='|' read -r fl mtch; do
+    [ -n "$fl" ] || continue
+    live=0; if [ -n "$mtch" ]; then for p in $(pgrep -x codex 2>/dev/null); do tr '\0' ' ' </proc/$p/cmdline 2>/dev/null | grep -qF "$mtch" && live=$((live+1)); done; fi
+    open=$(sq "select count(*) from launch_control.runs where fleet_id='$fl' and ended_at is null"); open=${open:-0}
+    ex=$((open-live)); [ "$ex" -gt 0 ] && sq "update launch_control.runs set ended_at=now() where run_id in (select run_id from launch_control.runs where fleet_id='$fl' and ended_at is null order by started_at limit $ex)" >/dev/null
+  done < <(printf 'atalaya-cdmx|/home/atalaya/atalaya\npolymarket-main|/home/atalaya/poly-agentes\n')
+  for f in /home/atalaya/poly-agentes/logs/*.final.md; do [ -s "$f" ] || continue; n=$(basename "$f" .final.md); sq "update launch_control.claims set status='done',released_at=now() where fleet_id='polymarket-main' and mission='$n' and status='active'" >/dev/null; done
+  sleep 60
+done

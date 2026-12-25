@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# lc-budget - enforcement de presupuesto GENERICO por proyecto (agente-minutos/dia).
+# Mide agentes vivos por proyecto desde los heartbeats del supervisor, acumula en
+# launch_control.budgets.tokens_used (unidad = agente-minutos), y si supera token_cap
+# con auto_stop -> baja desired_n a 0, activa kill del proyecto y audita.
+set -uo pipefail
+LCDIR=/etc/launch-control
+STORE=$(grep -E '^STORE_URL=' "$LCDIR/store.env" | head -1 | cut -d= -f2- | tr -d '"')
+PSQL=$(command -v psql || echo /usr/bin/psql)
+WIN=${LC_BUDGET_WINDOW_HOURS:-24}
+sq(){ timeout 15 "$PSQL" "$STORE" -tAc "$1" 2>/dev/null; }
+while true; do
+  while IFS='|' read -r proj run; do
+    [ -n "$proj" ] || continue; run=${run:-0}
+    sq "update launch_control.budgets set tokens_used=0, window_start=now() where project='$proj' and window_start < now()-interval '$WIN hours'" >/dev/null
+    sq "insert into launch_control.budgets(project,token_cap,tokens_used,window_start,auto_stop) values('$proj',0,0,now(),false) on conflict (project) do nothing" >/dev/null
+    sq "update launch_control.budgets set tokens_used=coalesce(tokens_used,0)+$run where project='$proj'" >/dev/null
+    trip=$(sq "select 1 from launch_control.budgets b where b.project='$proj' and b.auto_stop and b.token_cap>0 and b.tokens_used>=b.token_cap and exists(select 1 from launch_control.fleets f where f.project=b.project and f.desired_n>0)")
+    if [ "$trip" = "1" ]; then
+      sq "update launch_control.fleets set desired_n=0, breaker_reason='presupuesto excedido (auto-stop)', breaker_at=now(), updated_at=now() where project='$proj' and desired_n>0" >/dev/null
+      sq "insert into launch_control.flags(scope,kill,reason,set_by,set_at) values('project:$proj',true,'presupuesto excedido',' lc-budget',now()) on conflict (scope) do update set kill=true,reason='presupuesto excedido',set_at=now()" >/dev/null
+      sq "insert into launch_control.audit(at,actor,action,scope,detail) values(now(),'lc-budget','budget_autostop','project:$proj',jsonb_build_object('used',(select tokens_used from launch_control.budgets where project='$proj'),'cap',(select token_cap from launch_control.budgets where project='$proj')))" >/dev/null
+    fi
+  done < <(sq "select f.project, coalesce(sum((regexp_match(h.status,'run=([0-9]+)'))[1]::int),0) from launch_control.fleets f left join launch_control.heartbeats h on h.fleet_id=f.fleet_id and h.worker_id='supervisor' and h.last_seen>now()-interval '3 min' group by f.project")
+  sleep 60
+done

@@ -17,7 +17,7 @@ used(){ df -P / | awk 'NR==2{gsub("%","",$5); print $5}'; }
 U0=$(used)
 
 # 1. sesiones de codex de más de 2 días (puro scratch: grabaciones de sesión)
-find "$HOME/.codex/sessions" -type f -mtime +2 -delete 2>/dev/null
+find "$HOME/.codex/sessions" -type f -mmin +720 -delete 2>/dev/null
 find "$HOME/.codex/sessions" -type d -empty -delete 2>/dev/null
 # 2. cachés regenerables
 rm -rf "$HOME/.cache/"* 2>/dev/null

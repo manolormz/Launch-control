@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# lc_sql — único camino de los agentes a la base de Atalaya (rol capado atalaya_agent, máx 8 conexiones).
+# Uso: lc_sql "SQL"  (salida TSV)   |   lc_sql "SQL" --csv
+set -uo pipefail
+AENV=/etc/launch-control/agent.env
+AURL="$(grep -E '^AGENT_URL=' "$AENV" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"')"
+[ -n "$AURL" ] || { echo "lc_sql: falta AGENT_URL en $AENV" >&2; exit 2; }
+SQL="${1:?uso: lc_sql \"SQL\"}"
+if [ "${2:-}" = "--csv" ]; then
+  timeout 40 psql "$AURL" -v ON_ERROR_STOP=1 --csv -c "$SQL"
+else
+  timeout 40 psql "$AURL" -v ON_ERROR_STOP=1 -tA -F $'\t' -c "$SQL"
+fi
