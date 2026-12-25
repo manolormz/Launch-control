@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""Launch Control mission dispatcher. Python 3 standard library only."""
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import itertools
+import uuid
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from pathlib import Path
+
+LC_DIR = Path(os.environ.get("LC_DIR", "/etc/launch-control"))
+MISSIONS_DIR = Path(os.environ.get("MISSIONS_DIR", "/home/atalaya/missions"))
+CODEX_BIN = os.environ.get("CODEX_BIN", "/home/atalaya/.local/bin/codex")
+PSQL_BIN = os.environ.get("PSQL_BIN", "/usr/bin/psql")
+STORE_ENV = Path(os.environ.get("STORE_ENV", str(LC_DIR / "store.env")))
+WORKER = os.environ.get("WORKER", f"lc-missions-{os.getpid()}")
+MAX_PARALLEL = max(1, int(os.environ.get("MAX_PARALLEL", "4")))
+POLL_SECONDS = 15
+HEARTBEAT_SECONDS = 30
+TIME_SCALE = float(os.environ.get("TIME_SCALE", "1"))
+REPORT_LIMIT = 60 * 1024
+TAIL_LIMIT = 8 * 1024
+LEASE_SECONDS = int(os.environ.get("LEASE_SECONDS", "120"))
+WORKER_COUNTER = itertools.count()
+
+
+def store_url():
+    try:
+        for line in STORE_ENV.read_text().splitlines():
+            if line.startswith("STORE_URL="):
+                return line.partition("=")[2].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    raise RuntimeError(f"No se pudo leer {STORE_ENV}")
+
+
+def sql_call(function, args):
+    # Arguments are JSON encoded and then quoted as SQL string literals. Functions
+    # accept jsonb-friendly scalar arguments; no user input is interpolated raw.
+    values = []
+    for arg in args:
+        if arg is None:
+            values.append("NULL")
+        elif isinstance(arg, bool):
+            values.append("true" if arg else "false")
+        elif isinstance(arg, (int, float)):
+            values.append(str(arg))
+        else:
+            values.append("'" + str(arg).replace("'", "''") + "'")
+    query = f"select {function}({','.join(values)})::text"
+    result = subprocess.run([PSQL_BIN, store_url(), "-X", "-qAt", "-c", query],
+                            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            timeout=15, check=False)
+    if result.returncode:
+        raise RuntimeError(f"psql fallo ({result.returncode}): {result.stderr[-1000:]}")
+    raw = result.stdout.strip()
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("Respuesta SQL no es jsonb") from exc
+
+
+def as_dict(value):
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, list) and value and isinstance(value[0], dict):
+        return value[0]
+    return {}
+
+
+def redact(text):
+    text = re.sub(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/-]+=*", r"\1[REDACTED]", text)
+    text = re.sub(r"(?i)\b(token|api[_-]?key|password|passwd|secret)(\s*[:=]\s*)[^\s,;]+",
+                  r"\1\2[REDACTED]", text)
+    text = re.sub(r"(?i)\bhttps?://[^\s/@:]+:[^\s/@]+@", "https://[REDACTED]@", text)
+    return text
+
+
+def minimal_child_env():
+    lang = os.environ.get("LANG", "C.UTF-8")
+    return {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "HOME": os.environ.get("HOME", str(Path.home())),
+        "LANG": lang,
+        "LC_ALL": os.environ.get("LC_ALL", lang),
+        "TERM": os.environ.get("TERM", "dumb"),
+    }
+
+
+def tail(path, limit=TAIL_LIMIT):
+    try:
+        with path.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - limit))
+            return redact(f.read().decode("utf-8", "replace"))[-limit:]
+    except OSError:
+        return ""
+
+
+def get_id(obj, *names):
+    for name in names:
+        if name in obj and obj[name] is not None:
+            return obj[name]
+    return None
+
+
+def previous_context(mission_id):
+    state = as_dict(sql_call("launch_control.mision_estado", [mission_id]))
+    attempts = state.get("attempts") or state.get("intentos") or []
+    if isinstance(attempts, dict):
+        attempts = attempts.get("attempts", [])
+    rows = []
+    for item in attempts if isinstance(attempts, list) else []:
+        if not isinstance(item, dict):
+            continue
+        rows.append(f"Intento {item.get('n', '?')}: diagnosis={item.get('diagnosis') or '(sin diagnosis)'}\n"
+                    f"log_tail:\n{item.get('log_tail') or '(vacío)'}")
+    return "\n\n".join(rows) if rows else "(ninguno)"
+
+
+def build_prompt(mission):
+    mid = get_id(mission, "mission_id", "id")
+    acceptance = mission.get("acceptance") or "(sin criterios adicionales)"
+    resume_note = mission.get("resume_note")
+    resume = f"\n\nAvance heredado: {resume_note}" if resume_note else ""
+    return (f"{mission.get('prompt', '')}\n\nCriterios de aceptación:\n{acceptance}\n\n"
+            f"Intentos anteriores:\n{previous_context(mid)}{resume}\n\n"
+            'Escribe REPORT.md con primera línea "ESTADO: RESUELTO" o "ESTADO: IMPOSIBLE". '
+            "No salgas de tu carpeta, no toques secretos, no evadas captchas ni límites.")
+
+
+def run_process(mission, attempt_n, workdir, worker):
+    mid = int(get_id(mission, "mission_id", "id"))
+    minutes = max(1, int(mission.get("max_minutes", 60)))
+    sandbox = mission.get("sandbox")
+    if sandbox not in ("read-only", "workspace-write"):
+        raise RuntimeError("sandbox ausente o inválido")
+    if not shutil.which(CODEX_BIN):
+        raise RuntimeError("binario de Codex no existe o no es ejecutable")
+    cmd = [CODEX_BIN, "exec", "--skip-git-repo-check", "-s", sandbox]
+    if mission.get("network") is True:
+        cmd += ["-c", "sandbox_workspace_write.network_access=true"]
+    cmd += ["-C", str(workdir), "-o", "out.txt", "-"]
+    log_path = workdir / "codex.log"
+    child_env = minimal_child_env()
+    with log_path.open("wb") as log:
+        proc = subprocess.Popen(cmd, cwd=workdir, env=child_env, stdin=subprocess.PIPE, stdout=log,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+        prompt = build_prompt(mission).encode()
+        try:
+            proc.stdin.write(prompt)
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        deadline = time.monotonic() + minutes * 60 * TIME_SCALE
+        next_hb = time.monotonic() + HEARTBEAT_SECONDS * TIME_SCALE
+        last_heartbeat_ok = time.monotonic()
+        outcome = None
+        diagnosis_override = None
+        while proc.poll() is None:
+            now = time.monotonic()
+            if now >= deadline:
+                outcome = "timeout"
+                kill_group(proc)
+                break
+            if now >= next_hb:
+                try:
+                    response = sql_call("launch_control.mision_latido", [mid, worker, attempt_n, LEASE_SECONDS])
+                    last_heartbeat_ok = time.monotonic()
+                    if isinstance(response, dict) and response.get("cancel"):
+                        reason = response.get("reason")
+                        outcome = "cancelled"
+                        if reason in ("kill", "budget"):
+                            diagnosis_override = f"detenido por {reason}"
+                        kill_group(proc)
+                        break
+                except Exception as exc:
+                    message = redact(str(exc))
+                    print(f"lc-missions: latido falló: {message}", file=sys.stderr, flush=True)
+                    if "asignación perdida" in str(exc):
+                        kill_group(proc)
+                        return "lost_assignment", 1, "", "asignación perdida", tail(log_path)
+                    if time.monotonic() - last_heartbeat_ok > 90 * TIME_SCALE:
+                        outcome = "error"
+                        diagnosis_override = "sin conexión con el plano de control"
+                        kill_group(proc)
+                        break
+                next_hb = now + HEARTBEAT_SECONDS * TIME_SCALE
+            time.sleep(min(0.25, max(0.01, deadline - now)))
+        try:
+            code = proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            kill_group(proc)
+            code = proc.wait()
+        if outcome is None:
+            outcome = "ok" if code == 0 else "error"
+    report_path = workdir / "REPORT.md"
+    report = ""
+    try:
+        report = report_path.read_bytes()[:REPORT_LIMIT].decode("utf-8", "replace")
+    except OSError:
+        pass
+    diagnosis = diagnosis_override or (report.splitlines()[0][:1000] if report else ("timeout" if outcome == "timeout" else
+                  "cancelled" if outcome == "cancelled" else f"codex exit code {code}"))
+    if outcome == "ok" and not report:
+        outcome, diagnosis = "error", "Falta REPORT.md"
+    return outcome, code, report, diagnosis, tail(log_path)
+
+
+def kill_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+
+
+def mission_workdir(mission):
+    mid = int(get_id(mission, "mission_id", "id"))
+    n = int(get_id(mission, "n", "attempt", "attempt_n") or mission.get("attempts") or 1)
+    artifact_dir = MISSIONS_DIR / f"m{mid}-a{n}"
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    if n > 1:
+        previous = MISSIONS_DIR / f"m{mid}-a{n-1}"
+        if previous.is_dir():
+            copied = 0
+            for src in previous.rglob("*"):
+                if not src.is_file() or src.name in ("codex.log", "out.txt"):
+                    continue
+                size = src.stat().st_size
+                if copied + size > 50 * 1024 * 1024:
+                    break
+                dst = artifact_dir / src.relative_to(previous)
+                if not dst.exists():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+                    copied += size
+    if copied:
+        mission["resume_note"] = f"Se copiaron {copied} bytes del intento {n-1}; revisa AVANCE.txt y los demás archivos heredados."
+    project_data = mission.get("project") if isinstance(mission.get("project"), dict) else {}
+    repo = mission.get("repo") or project_data.get("repo")
+    if not repo:
+        return artifact_dir, n, None
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", str(repo)):
+        raise RuntimeError("Formato repo inválido")
+    project = mission.get("project_id") or project_data.get("project") or project_data.get("name") or repo.replace("/", "-")
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(project))[:100]
+    base = MISSIONS_DIR / ".bases" / slug
+    wt = MISSIONS_DIR / ".worktrees" / f"m{mid}-a{n}"
+    base.parent.mkdir(parents=True, exist_ok=True)
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    if not (base / ".git").exists():
+        subprocess.run(["git", "clone", "--depth", "50", f"https://github.com/{repo}", str(base)],
+                       env=minimal_child_env(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=300, check=True)
+    else:
+        subprocess.run(["git", "-C", str(base), "fetch", "-q", "--depth", "50", "origin"],
+                       env=minimal_child_env(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=300, check=True)
+    subprocess.run(["git", "-C", str(base), "worktree", "prune"], stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, env=minimal_child_env(), check=False)
+    if wt.exists():
+        subprocess.run(["git", "-C", str(base), "worktree", "remove", "--force", str(wt)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=minimal_child_env(), check=False)
+        shutil.rmtree(wt, ignore_errors=True)
+    subprocess.run(["git", "-C", str(base), "worktree", "add", "--detach", str(wt), "origin/HEAD"],
+                   env=minimal_child_env(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120, check=True)
+    prior_patch = MISSIONS_DIR / f"m{mid}-a{n-1}" / "ANTERIOR.patch" if n > 1 else None
+    if prior_patch and prior_patch.is_file():
+        check = subprocess.run(["git", "-C", str(wt), "apply", "--check", str(prior_patch)],
+                                   env=minimal_child_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        if check.returncode == 0:
+            subprocess.run(["git", "-C", str(wt), "apply", str(prior_patch)], env=minimal_child_env(), check=True)
+            mission["resume_note"] = f"Se aplicó limpiamente ANTERIOR.patch del intento {n-1}."
+        else:
+            shutil.copy2(prior_patch, artifact_dir / "ANTERIOR.patch")
+            mission["resume_note"] = "ANTERIOR.patch del intento previo no aplica limpio; está disponible en esta carpeta para resolver el conflicto."
+    return wt, n, (base, wt, artifact_dir)
+
+
+def dispatch_once(worker=WORKER):
+    if (LC_DIR / "STOP").exists():
+        time.sleep(POLL_SECONDS * TIME_SCALE)
+        return False
+    sql_call("launch_control.misiones_recuperar", [])
+    taken = as_dict(sql_call("launch_control.mision_tomar", [worker, LEASE_SECONDS]))
+    if not taken:
+        time.sleep(POLL_SECONDS * TIME_SCALE)
+        return False
+    mission = as_dict(taken.get("mission"))
+    if not mission:
+        raise RuntimeError("mision_tomar no devolvió el objeto mission")
+    mission["attempt_n"] = taken.get("attempt_n")
+    mission["repo"] = taken.get("repo")
+    workdir, n, git_context = None, 1, None
+    try:
+        required = ("mission_id", "project", "title", "prompt", "requested_by", "sandbox", "max_minutes")
+        absent = [key for key in required if mission.get(key) is None or mission.get(key) == ""]
+        if absent:
+            raise RuntimeError("faltan datos de seguridad: " + ", ".join(absent))
+        if mission["sandbox"] not in ("read-only", "workspace-write"):
+            raise RuntimeError("sandbox ausente o inválido")
+        if mission["network"] is None or not isinstance(mission["network"], bool):
+            raise RuntimeError("dato de seguridad inválido: network")
+        if not shutil.which(CODEX_BIN):
+            raise RuntimeError("binario de Codex no existe o no es ejecutable")
+        workdir, n, git_context = mission_workdir(mission)
+        n = int(taken.get("attempt_n") or n)
+        # Recheck the control plane after all preparation and immediately before launch.
+        check = as_dict(sql_call("launch_control.mision_latido",
+                                 [get_id(mission, "mission_id", "id"), worker, n, LEASE_SECONDS]))
+        if check.get("cancel"):
+            outcome, code, report = "cancelled", 1, ""
+            diagnosis, log_tail = "detenido por " + str(check.get("reason") or "cancel"), ""
+        else:
+            outcome, code, report, diagnosis, log_tail = run_process(mission, n, workdir, worker)
+    except Exception as exc:
+        outcome, code, report, diagnosis, log_tail = "blocked", 1, "", redact(str(exc)), ""
+    if git_context:
+        base, wt, artifact_dir = git_context
+        patch = subprocess.run(["git", "-C", str(wt), "diff", "--binary", "HEAD"],
+                               env=minimal_child_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        if patch.returncode == 0 and patch.stdout and len(patch.stdout) <= 2 * 1024 * 1024:
+            (artifact_dir / "ANTERIOR.patch").write_bytes(patch.stdout)
+        for name in ("REPORT.md", "codex.log", "out.txt"):
+            source = wt / name
+            if source.is_file():
+                shutil.copy2(source, artifact_dir / name)
+        subprocess.run(["git", "-C", str(base), "worktree", "remove", "--force", str(wt)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=minimal_child_env(), check=False)
+        subprocess.run(["git", "-C", str(base), "worktree", "prune"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=minimal_child_env(), check=False)
+    if outcome == "lost_assignment":
+        return True
+    finish_args = [get_id(mission, "mission_id", "id"), worker, n, outcome, code, report, log_tail, diagnosis]
+    for attempt in range(3):
+        try:
+            sql_call("launch_control.mision_terminar", finish_args)
+            break
+        except Exception as exc:
+            if attempt == 2:
+                print(f"lc-missions: mision_terminar falló tras 3 intentos: {redact(str(exc))}",
+                      file=sys.stderr, flush=True)
+                raise
+            time.sleep((attempt + 1) * TIME_SCALE)
+    return True
+
+
+def main():
+    startup_guard()
+    once = "--once" in sys.argv
+    if once:
+        startup_recover()
+        try:
+            dispatch_once()
+        except Exception as exc:
+            print(f"lc-missions: {redact(str(exc))}", file=sys.stderr, flush=True)
+        return 0
+    startup_recover()
+    with ThreadPoolExecutor(max_workers=MAX_PARALLEL) as pool:
+        futures = {}
+        backoff = 5.0
+        while True:
+            for _ in range(MAX_PARALLEL - len(futures)):
+                worker = f"{WORKER}-{os.getpid()}-{next(WORKER_COUNTER)}-{uuid.uuid4().hex[:8]}"
+                futures[pool.submit(dispatch_once, worker)] = worker
+            finished, _ = wait(futures, timeout=POLL_SECONDS * TIME_SCALE, return_when=FIRST_COMPLETED)
+            for future in finished:
+                futures.pop(future, None)
+                try:
+                    future.result()
+                    backoff = 5.0
+                except Exception as exc:
+                    print(f"lc-missions: {redact(str(exc))}", file=sys.stderr, flush=True)
+                    time.sleep(backoff * TIME_SCALE)
+                    backoff = min(60.0, backoff * 2)
+
+
+def startup_guard(source=None):
+    if "LC_ALLOW_UNSAFE" in os.environ:
+        raise SystemExit("lc-missions: LC_ALLOW_UNSAFE está definida; inicio bloqueado")
+    source = Path(__file__).read_text(encoding="utf-8") if source is None else source
+    bypass = "--dangerously-" + "bypass-approvals-and-sandbox"
+    if bypass in source:
+        raise SystemExit("lc-missions: cadena de bypass del sandbox detectada; inicio bloqueado")
+def startup_recover():
+    try:
+        sql_call("launch_control.misiones_recuperar", [])
+        cleanup_orphan_worktrees()
+    except Exception as exc:
+        print(f"lc-missions: recuperación inicial falló: {redact(str(exc))}", file=sys.stderr, flush=True)
+
+
+def cleanup_orphan_worktrees():
+    root = MISSIONS_DIR / ".worktrees"
+    if not root.exists():
+        return
+    live = sql_call("launch_control.misiones_listar", [None, "running", 200]) or []
+    live_names = set()
+    for row in live:
+        mid = row.get("mission_id")
+        n = row.get("attempts")
+        live_names.add(f"m{mid}-a{n}")
+    for entry in root.iterdir():
+        if entry.name in live_names:
+            continue
+        if entry.is_dir():
+            shutil.rmtree(entry, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

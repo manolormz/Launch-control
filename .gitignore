@@ -8,3 +8,8 @@ agent.env
 STOP
 __pycache__/
 *.pyc
+node_modules/
+__pycache__/
+PG_TEST_URL.txt
+*.log
+.pgdata*/
