@@ -19,6 +19,18 @@ mkdir -p "$(dirname "$LOG")" 2>/dev/null || LOG="/tmp/lc-$FLEET.log"
 STORE_URL=""; [ -f "$LCDIR/store.env" ] && STORE_URL="$(grep -E '^STORE_URL=' "$LCDIR/store.env" | head -1 | cut -d= -f2- | tr -d '"')"
 PSQL="$(command -v psql || echo /usr/bin/psql)"
 sq(){ [ -n "$STORE_URL" ] || return 1; timeout 10 env PGCONNECT_TIMEOUT=5 "$PSQL" -w "$STORE_URL" -tAc "$1" </dev/null 2>/dev/null; }
+sqlq(){ printf '%s' "$1" | sed "s/'/''/g"; }
+ingest_alerts(){
+  local file="$1" line sev fl kind msg
+  while IFS= read -r line; do
+    case "$line" in LC_ALERT\|*)
+      IFS='|' read -r _ sev fl kind msg <<<"$line"
+      [ -n "$sev" ] && [ -n "$kind" ] || continue
+      sq "insert into launch_control.alerts(severity,fleet_id,kind,message) values('$(sqlq "$sev")','$(sqlq "$fl")','$(sqlq "$kind")','$(sqlq "$msg")')" >/dev/null
+      ;;
+    esac
+  done <"$file"
+}
 hb(){ sq "insert into launch_control.heartbeats(fleet_id,worker_id,status,pid,last_seen) values('$FLEET','supervisor','$1',$$,now()) on conflict (fleet_id,worker_id) do update set status=excluded.status,pid=excluded.pid,last_seen=now()" >/dev/null 2>&1; }
 # cuenta/mata SOLO los codex de ESTE fleet (match por workdir en /proc/*/cmdline) -> bulkhead entre proyectos
 flist(){ local p; [ -n "$MATCH" ] || return 0; for p in $(pgrep -x codex 2>/dev/null); do tr '\0' ' ' <"${LC_PROC_ROOT:-/proc}/$p/cmdline" 2>/dev/null | grep -qF "$MATCH" && echo "$p"; done; }
@@ -52,7 +64,16 @@ while true; do
   if [ "$run" -gt "$eff" ]; then reap "$eff"; run="$(cnt)"; fi
   while [ "$run" -lt "$eff" ]; do
     [ -n "$LAUNCH" ] || { echo "$(date -u +%FT%TZ) sin LAUNCH configurado; no se inicia agente" >> "$LOG"; break; }
-    "$LAUNCH" "$FLEET" || break; sleep 3; run="$(cnt)"
+    launch_out="$(mktemp "${TMPDIR:-/tmp}/lc-launch-${FLEET}.XXXXXX")"
+    if "$LAUNCH" "$FLEET" >"$launch_out" 2>&1; then
+      cat "$launch_out" >>"$LOG"
+    else
+      cat "$launch_out" >>"$LOG"
+      ingest_alerts "$launch_out"
+      rm -f "$launch_out"
+      break
+    fi
+    rm -f "$launch_out"; sleep 3; run="$(cnt)"
   done
   hb "eff=$eff run=$(cnt) src=$src"
   echo "$(date -u +%FT%TZ) eff=$eff run=$(cnt) src=$src" >> "$LOG"
