@@ -16,7 +16,7 @@ corrige este archivo en el mismo PR en que lo descubras.
 | Lanzar una misión suelta de Codex (una vez, con su propio prompt) | terminal remota + `codex exec` | servidor `atalaya-worker-01` |
 | Crear una flota nueva o cambiar su misión | terminal remota + `lc add` y archivos en `/etc/launch-control` | servidor |
 
-No hay SSH. Solo necesitas un conector SQL a esos dos proyectos de Supabase. El dueño (Manolo) controla lo mismo
+El control de flotas existentes requiere permisos SQL sobre Enterprise. La terminal es independiente: si el conector prohíbe ejecutar comandos del sistema mediante SQL, no uses control.encolar para ese fin. Necesitas una terminal autorizada para crear flotas o lanzar misiones sueltas. Un heartbeat solo acredita que el supervisor reporta estado. El dueño (Manolo) controla lo mismo
 desde Telegram con el bot `@Mprojectsbot`.
 
 ## 1. Arquitectura
@@ -59,12 +59,18 @@ from launch_control.fleets order by fleet_id;
 select scope, kill from launch_control.flags;                 -- kill global y por proyecto
 select fleet_id, worker_id, status, last_seen
 from launch_control.heartbeats order by last_seen desc;        -- supervisores vivos
-select severity, fleet_id, kind, message, created_at
-from launch_control.alerts order by created_at desc limit 20;  -- alertas recientes
+select severity, fleet_id, kind, message, at
+from launch_control.alerts order by at desc limit 20;  -- alertas recientes
 ```
 
 Agentes efectivos de una flota = `min(desired_n, max_n, health_cap)`, y 0 si `enabled = false` o hay `kill` global o
 del proyecto.
+
+### Validación previa (25-dic-2026)
+
+En Enterprise se observaron flags.set_at y alerts.id, at, delivered. El esquema de instalación y los clientes bin/lc y bot/lc_bot.py en el repo usan nombres distintos. Confirma la versión instalada antes de confiar en avisos, kill o resume. No ejecutes el esquema de instalación para reconciliar producción. Verifica en un entorno aislado el ciclo completo, incluida la lectura del estado tras cada cambio. Un EXPLAIN sin ANALYZE valida la planificación sin aplicar el cambio.
+
+El lanzador persistente de este repo deshabilita el aislamiento de Codex y sus aprobaciones. Un worktree separa archivos pero no restringe permisos del sistema. Verifica los límites efectivos del proceso antes de habilitar una flota.
 
 ### Encender, ajustar y apagar
 
@@ -78,9 +84,9 @@ update launch_control.fleets set enabled = false, updated_at = now() where fleet
 
 -- freno de emergencia de un proyecto, o de todo
 insert into launch_control.flags(scope, kill) values ('project:kentra', true)
-  on conflict (scope) do update set kill = true, updated_at = now();
+  on conflict (scope) do update set kill = true, set_at = now();
 insert into launch_control.flags(scope, kill) values ('global', true)
-  on conflict (scope) do update set kill = true, updated_at = now();
+  on conflict (scope) do update set kill = true, set_at = now();
 ```
 
 El supervisor tarda unos segundos en reflejar el cambio. Comprueba con `heartbeats` y, si tienes terminal, `lc status`.
