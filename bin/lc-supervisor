@@ -23,7 +23,7 @@ flist(){ local p; [ -n "$MATCH" ] || return 0; for p in $(pgrep -x codex 2>/dev/
 cnt(){ flist | grep -c . ; }
 reap(){ local keep=$1; flist | tail -n +$((keep+1)) | xargs -r kill 2>/dev/null; }
 while true; do
-  if [ -f "$LCDIR/STOP" ]; then reap 0; hb stopped_flag; echo "$(date -u +%FT%TZ) STOP -> reap" >> "$LOG"; sleep 10; continue; fi
+  if [ -f "$LCDIR/STOP" ]; then reap 0; hb stopped_flag; echo "$(date -u +%FT%TZ) STOP -> reap" >> "$LOG"; sleep 10; continve; fi
   [ -n "$PRELOOP" ] && [ -x "$PRELOOP" ] && "$PRELOOP" >/dev/null 2>&1
   # watchdog TTL: matar agentes de ESTE fleet que excedan MAX_AGENT_MIN sin terminar
   if [ "${MAX_AGENT_MIN:-0}" -gt 0 ]; then

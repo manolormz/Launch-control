@@ -1,0 +1,14 @@
+[Unit]
+Description=Launch Control - enforcement de presupuesto (agente-minutos/dia, auto-stop)
+After=network-online.target
+[Service]
+Type=simple
+User=atalaya
+Group=atalaya
+ExecStart=/usr/local/bin/lc-budget
+Restart=always
+RestartSec=10
+MemoryMax=128M
+CPUQuota=15%
+[Install]
+WantedBy=multi-user.target

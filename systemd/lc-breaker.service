@@ -1,0 +1,12 @@
+[Unit]
+Description=Launch Control - circuit breaker autonomo (ajusta health_cap por salud de la base)
+After=network-online.target
+[Service]
+Type=simple
+User=atalaya
+Environment=HOME=/home/atalaya
+ExecStart=/home/atalaya/.atalaya-agente/lc_breaker.sh
+Restart=always
+RestartSec=10
+[Install]
+WantedBy=multi-user.target

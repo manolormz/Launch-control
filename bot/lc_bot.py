@@ -235,7 +235,7 @@ def main():
         sys.exit(1)
     row = db("select update_id from launch_control.bot_state where id=1")
     offset = int(row[0][0]) + 1 if row and row[0][0] else 0
-    tg("deleteWebhook")  # usamos long-polling
+    tg("deleteWebhook")
     last_notify = 0
     while True:
         upd = tg("getUpdates", offset=offset, timeout=30, allowed_updates=["message", "callback_query"])
@@ -250,7 +250,7 @@ def main():
             if chat_id is None:
                 continue
             if not allowed(chat_id):
-                send(chat_id, "🚫 No autorizado. Tu chat_id: <code>%s</code>" % chat_id)
+                send(chat_id, "🚛 No autorizado. Tu chat_id: <code>%s</code>" % chat_id)
                 continue
             if not text.startswith("/"):
                 continue
