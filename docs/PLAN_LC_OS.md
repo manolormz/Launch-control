@@ -160,3 +160,41 @@ se limita con los presupuestos por proyecto que ya existen.
 
 P0.1 y P0.5 están detenidos por una decisión del dueño: autorizar que el servidor suba código a GitHub con la
 credencial que ya tiene, o crear él los repos y dar acceso de escritura a la sesión que los sube.
+
+## 9. Requisitos incorporados tras la revisión de ChatGPT (2026-12-25)
+
+Dirección confirmada: evolución incremental de lo que existe, sin reingeniería. Se conservan Supabase como plano
+de control, Hetzner, los supervisores systemd, los lanzadores, Telegram, el esquema `launch_control` y la
+compatibilidad con los proyectos actuales. El tablero queda fuera hasta que el backend esté completo y probado.
+
+Prioridades vigentes (sustituyen la numeración de la sección 4 donde difieran):
+
+| Prioridad | Contenido |
+|---|---|
+| P0 | Seguridad, aislamiento y reproducibilidad. |
+| P1 | Motor de misiones y acceso desde chat. Criterio rector: ChatGPT administra una misión de principio a fin desde una conversación nueva, sin ayuda de Claude. |
+| P2 | Supervisión, recuperación y memoria compartida. |
+| P3 | Administración de infraestructura con operaciones tipadas. |
+| P4 | Tablero y optimización. |
+
+Requisitos obligatorios y cómo se cumplen sin dependencias nuevas:
+
+| # | Requisito | Cómo |
+|---|---|---|
+| 1 | Paridad entre operación, API y MCP | Toda operación es una función SQL; API y MCP se generan del mismo catálogo. Las restricciones de cada cliente se anotan en la matriz. |
+| 2 | Identidades autenticadas por operador, proyecto, agente y servicio | Un rol de Postgres por operador y por servicio, con permisos solo de ejecución sobre las funciones. Hoy la identidad es declarativa (`p_by`): se dice así hasta que esto exista. |
+| 3 | Misiones con checkpoints, dependencias, reasignación, evidencia, cancelación y recuperación | La versión mínima (en construcción) cubre cola, intentos con diagnóstico, cancelación y recuperación por lease. Checkpoints y dependencias entran después, sobre las mismas tablas. |
+| 4 | Supervisor permanente, independiente de las conversaciones | Ya es así: los supervisores y el despachador son servicios systemd que leen la base. |
+| 5 | Puerta de administración de infraestructura | Catálogo cerrado de operaciones (P3), ejecutadas por un servicio del worker, no por shell libre. |
+| 6 | Memoria institucional versionada por proyecto | Documentos en el repo de cada proyecto más un índice en la base (P2). |
+| 7 | Auditoría con estado anterior, posterior, responsable, resultado y correlación | Se amplía `launch_control.audit.detail` con esos campos; las funciones nuevas ya escriben auditoría y eventos por misión. |
+| 8 | Aprobaciones impuestas por el sistema | Las funciones de riesgo alto exigen una fila `approved` vigente y fallan sin ella; deja de depender de que el agente la pida. |
+| 9 | Respaldos y restauraciones probadas | Prueba de restauración en un ambiente aislado, con evidencia (P2). |
+| 10 | Pruebas automáticas y detección de regresiones | Cada función con prueba en base embebida (PGlite) y prueba de punta a punta con el despachador real; se corren en CI del repo. |
+| 11 | Matriz de cobertura con evidencia | `docs/COBERTURA.md` generada desde el catálogo y los resultados de las pruebas. |
+| 12 | Compatibilidad hacia atrás y migraciones por PR | Los cambios de esquema solo agregan; nada se renombra ni se borra sin periodo de convivencia. |
+| 13 | Sin dependencias nuevas sin justificar | Postgres, systemd, bash y Python de la biblioteca estándar. PGlite solo para pruebas. |
+| 14 | ChatGPT de principio a fin | Es el criterio de aceptación de P1. |
+| 15 | Tablero después | P4. |
+
+Regla de reporte: ninguna capacidad se declara completa sin prueba; lo no probado se dice expresamente.
