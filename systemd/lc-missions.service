@@ -1,0 +1,26 @@
+[Unit]
+Description=Launch Control mission dispatcher
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=atalaya
+Group=atalaya
+Environment=HOME=/home/atalaya
+Environment=MAX_PARALLEL=4
+ExecStart=/opt/launch-control/bin/lc-missions
+Restart=always
+RestartSec=5
+MemoryMax=2G
+CPUQuota=200%
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/home/atalaya/missions /home/atalaya/.codex
+# Al detener el servicio, termina también cualquier agente hijo; no deben quedar huérfanos.
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target
