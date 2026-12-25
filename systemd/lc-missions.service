@@ -16,9 +16,9 @@ MemoryMax=2G
 CPUQuota=200%
 NoNewPrivileges=true
 PrivateTmp=true
-ProtectSystem=full
+ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/home/atalaya/missions /home/atalaya/.codex
+ReadWritePaths=/home/atalaya/missions
 # Al detener el servicio, termina también cualquier agente hijo; no deben quedar huérfanos.
 KillMode=control-group
 

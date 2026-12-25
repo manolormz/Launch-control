@@ -29,6 +29,7 @@ class DispatcherTests(unittest.TestCase):
         self.env.update({"LC_DIR": str(self.root / "etc"),
                          "MISSIONS_DIR": str(self.root / "missions"),
                          "STORE_ENV": str(self.store), "PSQL_BIN": "psql", "CODEX_BIN": "codex",
+                         "MISSION_EXECUTOR": str(ROOT / "tools/test-mission-exec"),
                          "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
                          "STATE_FILE": str(self.state),
                          "DONE_FILE": str(self.done), "CHILD_PID": str(self.pidfile),
@@ -203,10 +204,10 @@ elif mode == "sleep":
             self.assertIn("sandbox", self.result()[7])
 
     def test_missing_codex_is_blocked(self):
-        self.env["CODEX_BIN"] = str(self.root / "not-installed")
+        self.env["MISSION_EXECUTOR"] = str(self.root / "not-installed")
         self.launch()
         self.assertEqual(self.result()[3], "blocked")
-        self.assertIn("Codex", self.result()[7])
+        self.assertIn("ejecutor", self.result()[7])
 
     def test_startup_guard_rejects_unsafe_environment(self):
         self.env["LC_ALLOW_UNSAFE"] = ""

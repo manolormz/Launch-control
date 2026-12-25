@@ -1,0 +1,20 @@
+#!/usr/bin/python3
+"""Unprivileged transient-unit entrypoint: copy staged task and exec Codex."""
+import argparse, os, shutil
+
+p = argparse.ArgumentParser()
+p.add_argument('--stage', required=True)
+p.add_argument('--work', required=True)
+p.add_argument('--codex', required=True)
+p.add_argument('--sandbox', choices=('read-only', 'workspace-write'), required=True)
+a = p.parse_args()
+for name in os.listdir(a.stage):
+    src, dst = os.path.join(a.stage, name), os.path.join(a.work, name)
+    if os.path.islink(src): os.symlink(os.readlink(src), dst)
+    elif os.path.isdir(src): shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
+    elif os.path.isfile(src): shutil.copy2(src, dst)
+    else: raise SystemExit('tipo de archivo de staging bloqueado')
+with open(os.path.join(a.work, '.lc-prompt'), 'rb') as prompt:
+    os.dup2(prompt.fileno(), 0)
+os.execvpe(a.codex, [a.codex, 'exec', '--skip-git-repo-check', '-s', a.sandbox,
+                     '-C', a.work, '-o', 'out.txt', '-'], os.environ.copy())

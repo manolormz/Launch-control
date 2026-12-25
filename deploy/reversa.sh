@@ -4,9 +4,11 @@ DRY=0 DELETE=0
 for arg in "$@"; do case "$arg" in --dry-run) DRY=1;; --borrar-datos) DELETE=1;; *) echo "Opción desconocida: $arg" >&2; exit 2;; esac; done
 for x in systemctl psql; do command -v "$x" >/dev/null || { echo "Falta prerequisito: $x" >&2; exit 1; }; done
 ENV_FILE=/etc/launch-control/store.env
-if (( DRY )); then echo "DRY-RUN: detener y deshabilitar lc-missions; borrar binario y unit; borrar datos=$DELETE (solo tablas y funciones del motor)"; exit 0; fi
+if (( DRY )); then echo "DRY-RUN: detener y deshabilitar lc-missions y lc-mission-broker.socket; borrar binarios y unidades; borrar datos=$DELETE (solo tablas y funciones del motor)"; exit 0; fi
 systemctl disable --now lc-missions.service || true
-rm -f /opt/launch-control/bin/lc-missions /etc/systemd/system/lc-missions.service
+systemctl disable --now lc-mission-broker.socket || true
+rm -f /opt/launch-control/bin/lc-missions /opt/launch-control/bin/lc-mission-exec /opt/launch-control/bin/lc-mission-client /usr/local/libexec/lc-mission-agent /usr/local/libexec/lc-mission/codex \
+ /etc/systemd/system/lc-missions.service /etc/systemd/system/lc-mission-broker.socket /etc/systemd/system/lc-mission-broker@.service
 systemctl daemon-reload
 if (( DELETE )); then
  [[ -r "$ENV_FILE" ]] || { echo "No se puede leer $ENV_FILE" >&2; exit 1; }

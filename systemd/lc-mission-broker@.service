@@ -1,0 +1,24 @@
+[Unit]
+Description=Privileged Launch Control mission broker connection
+After=systemd-user-sessions.service
+
+[Service]
+Type=exec
+User=root
+Group=root
+ExecStart=/opt/launch-control/bin/lc-mission-exec --socket
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/lc-mission /home/atalaya/missions
+MemoryMax=3G
+CPUQuota=300%
+TasksMax=256
+RuntimeMaxSec=3700
+KillMode=control-group

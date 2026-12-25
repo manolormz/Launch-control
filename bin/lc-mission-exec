@@ -1,0 +1,148 @@
+#!/usr/bin/python3
+"""Root-owned, argument-validating bridge from lc-missions to systemd."""
+import os, re, shutil, socket, subprocess, sys
+from pathlib import Path
+
+ROOT = Path('/var/lib/lc-mission/work')
+STAGING = Path('/var/lib/lc-mission/staging')
+SOURCE = Path('/home/atalaya/missions')
+AUTH = Path('/home/atalaya/.codex/auth.json')
+DEST_CODEX = '/usr/local/libexec/lc-mission/codex'
+AGENT = '/usr/local/libexec/lc-mission-agent'
+
+def call(args):
+    return subprocess.run(args, check=False)
+
+def safe_copy(src, dst):
+    if not src.is_dir() or src.is_symlink():
+        raise ValueError('staging inválido')
+    for base, dirs, files in os.walk(src, followlinks=False):
+        rel = Path(base).relative_to(src)
+        out = dst / rel
+        out.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for name in dirs:
+            p = Path(base) / name
+            if p.is_symlink():
+                (out / name).symlink_to(os.readlink(p), target_is_directory=True)
+                dirs.remove(name)
+        for name in files:
+            p = Path(base) / name
+            if p.is_symlink(): (out / name).symlink_to(os.readlink(p))
+            elif p.is_file(): shutil.copyfile(p, out / name)
+            else: raise ValueError('archivo inválido')
+
+def api_allow_args():
+    ips = set()
+    for host in ('api.openai.com', 'auth.openai.com', 'chatgpt.com'):
+        for info in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM):
+            ips.add(info[4][0])
+    # Permit the configured resolver addresses so the engine can resolve its
+    # API hostname. The agent still has no route to arbitrary destination IPs.
+    try:
+        for line in Path('/etc/resolv.conf').read_text().splitlines():
+            fields = line.split()
+            if len(fields) >= 2 and fields[0] == 'nameserver': ips.add(fields[1])
+    except OSError:
+        pass
+    return ['--property=IPAddressAllow=' + ' '.join(sorted(ips))]
+
+def main(argv):
+    if len(argv) not in (4, 7) or argv[1] not in ('run', 'stop'):
+        return 2
+    if not re.fullmatch(r'[1-9][0-9]{0,17}', argv[2]) or not re.fullmatch(r'[1-9][0-9]{0,5}', argv[3]):
+        return 2
+    mid, attempt = argv[2], argv[3]
+    unit = f'lc-mission-run-m{mid}-a{attempt}'
+    if argv[1] == 'stop':
+        return call(['/usr/bin/systemctl', 'stop', unit + '.service']).returncode
+    if argv[4] not in ('offline', 'network') or argv[5] not in ('artifact', 'worktree') or argv[6] not in ('read-only', 'workspace-write'): return 2
+    ident = f'm{mid}-a{attempt}'
+    src = (SOURCE / '.worktrees' / ident) if argv[5] == 'worktree' else (SOURCE / ident)
+    dst = ROOT / ident
+    stage = STAGING / ident
+    if dst.exists(): shutil.rmtree(dst)
+    if stage.exists(): shutil.rmtree(stage)
+    stage.mkdir(mode=0o700, parents=True)
+    safe_copy(src, stage)
+    # DynamicUser gives each concurrently running unit a distinct host UID.
+    # A read-only staging bind lets the dynamic-user entrypoint populate its state dir.
+    for base, dirs, files in os.walk(stage):
+        os.chown(base, 0, 0); os.chmod(base, 0o755)
+        for name in files:
+            p = Path(base) / name
+            mode = p.stat().st_mode & 0o777
+            os.chown(p, 0, 0); os.chmod(p, (mode & 0o111) | 0o644)
+    unitargs = ['/usr/bin/systemd-run', '--system', '--wait', '--pipe', '--collect', '--quiet',
+      '--unit=' + unit, '--property=DynamicUser=yes',
+      '--property=StateDirectory=lc-mission/work/' + ident, '--property=StateDirectoryMode=0700',
+      '--property=WorkingDirectory=/mission',
+      '--property=NoNewPrivileges=yes', '--property=ProtectSystem=strict', '--property=ProtectHome=yes',
+      '--property=PrivateTmp=yes', '--property=PrivateDevices=yes', '--property=SupplementaryGroups=',
+      '--property=InaccessiblePaths=/etc/launch-control /opt /var/run/docker.sock /home /run/lc-mission-broker.sock /var/lib/lc-mission',
+      '--property=BindPaths=' + str(dst) + ':/mission',
+      '--property=BindReadOnlyPaths=' + str(stage) + ':/run/lc-stage',
+      '--property=ProtectProc=invisible',
+      '--property=ProcSubset=pid',
+      '--property=LoadCredential=auth.json:' + str(AUTH),
+      '--property=MemoryMax=2G', '--property=CPUQuota=200%', '--property=TasksMax=128',
+      '--property=RuntimeMaxSec=3600', '--property=KillMode=control-group',
+      '--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6']
+    if argv[4] == 'offline':
+        unitargs += ['--property=IPAddressDeny=any'] + api_allow_args()
+    else:
+        unitargs += ['--property=IPAddressDeny=any', '--property=IPAddressAllow=any']
+    unitargs += ['--setenv=HOME=/mission', '--setenv=CODEX_HOME=/run/credentials/' + unit,
+      AGENT, '--stage', '/run/lc-stage', '--work', '/mission', '--codex', DEST_CODEX,
+      '--sandbox', argv[6]]
+    result = subprocess.run(unitargs, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, check=False)
+    if not dst.is_dir():
+        shutil.rmtree(stage, ignore_errors=True)
+        return result.returncode or 1
+    (dst / 'codex.log').write_bytes(result.stdout or b'')
+    # Return task files to the dispatcher-owned checkout. Never copy symlinks.
+    for base, dirs, files in os.walk(dst, followlinks=False):
+        rel = Path(base).relative_to(dst)
+        target = src / rel
+        target.mkdir(parents=True, exist_ok=True)
+        for name in list(dirs):
+            p = Path(base) / name
+            if p.is_symlink():
+                out = target / name
+                if out.is_symlink() or out.exists(): out.unlink()
+                out.symlink_to(os.readlink(p), target_is_directory=True)
+                dirs.remove(name)
+        for name in files:
+            p = Path(base) / name
+            if p.is_symlink():
+                out = target / name
+                if out.is_symlink() or out.exists(): out.unlink()
+                out.symlink_to(os.readlink(p))
+                os.chown(out, os.stat(src).st_uid, os.stat(src).st_gid, follow_symlinks=False)
+            elif p.is_file():
+                out = target / name
+                shutil.copyfile(p, out)
+                os.chown(out, os.stat(src).st_uid, os.stat(src).st_gid)
+    shutil.rmtree(stage, ignore_errors=True)
+    return result.returncode
+
+def serve_one():
+    import json
+    try:
+        request = json.loads(sys.stdin.readline())
+        args = request.get('args')
+        if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
+            raise ValueError('solicitud inválida')
+        code = main([sys.argv[0]] + args)
+    except Exception as exc:
+        print('lc-mission-exec: ' + str(exc), file=sys.stderr)
+        code = 1
+    sys.stdout.write(str(code) + '\n'); sys.stdout.flush()
+
+if __name__ == '__main__':
+    try:
+        if sys.argv[1:] == ['--socket']: serve_one(); sys.exit(0)
+        sys.exit(main(sys.argv))
+    except Exception as exc:
+        print('lc-mission-exec: ' + str(exc), file=sys.stderr)
+        sys.exit(1)

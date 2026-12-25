@@ -30,6 +30,7 @@ class MissionE2ETest(unittest.TestCase):
         self.env = os.environ.copy()
         self.env.update({"PGLITE_DIR": str(self.db), "PSQL_BIN": str(self.psql),
                          "CODEX_BIN": str(self.codex), "LC_DIR": str(self.etc),
+                         "MISSION_EXECUTOR": str(ROOT / "tools/test-mission-exec"),
                          "STORE_ENV": str(self.store), "MISSIONS_DIR": str(self.missions),
                          "WORKER": "e2e-worker", "MAX_PARALLEL": "1", "TIME_SCALE": "0.02"})
         for sql_file in (ROOT / "db" / "schema_base.sql", ROOT / "db" / "missions.sql"):

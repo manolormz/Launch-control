@@ -1,0 +1,7 @@
+#!/usr/bin/python3
+import os, subprocess, sys
+if len(sys.argv) > 1 and sys.argv[1] == 'stop': sys.exit(0)
+cmd = [os.environ['CODEX_BIN'], 'exec', '--skip-git-repo-check', '-s', 'workspace-write',
+       '-C', os.getcwd(), '-o', 'out.txt', '-']
+with open('.lc-prompt', 'rb') as prompt:
+    sys.exit(subprocess.run(cmd, stdin=prompt).returncode)
