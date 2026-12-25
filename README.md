@@ -1,5 +1,7 @@
 # Launch Control
 
+> **¿Eres una IA (Claude, ChatGPT, Codex, Gemini)?** Empieza por [`AGENTS.md`](AGENTS.md): cómo conectarte, operar flotas y lanzar misiones.
+
 Orquestador genérico de flotas de agentes (Codex) para los proyectos de Monram, con control por Telegram.
 Un solo punto de control para N proyectos: subir/bajar agentes, kill-switch, breaker de salud, y **aprobaciones de dueño** desde el celular.
 
