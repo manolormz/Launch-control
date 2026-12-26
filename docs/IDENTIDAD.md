@@ -7,6 +7,11 @@ de entropía. La comparación recorre todos los bytes de los hashes de igual lon
 una primitiva SQL documentada de comparación constante, así que esto es una mitigación razonable, no una
 garantía formal contra medición de tiempo.
 
+No se bloquean operadores por intentos fallidos. Con 384 bits aleatorios, la fuerza bruta no es viable;
+atribuir fallos al nombre declarado permitiría que cualquiera provocara una denegación de servicio contra
+otro operador. Además, registrar un fallo dentro de una transacción que luego aborta no es fiable en SQL
+puro: el registro se revierte junto con la transacción.
+
 ## Alta y conexión
 
 Un administrador ejecuta una sola vez por operador y entrega el resultado por un canal seguro:
@@ -57,8 +62,13 @@ select * from launch_control.operadores_listar(); -- no devuelve token_hash
 3. **on**: toda llamada de crear/cancelar/reintentar/aprobar/rechazar requiere token válido o rol mapeado.
    El actor y el solicitante almacenados son la identidad autenticada. La regla de no auto aprobación compara
    esa identidad con `missions.requested_by`. Si falta identidad, las funciones lanzan
-   `RAISE EXCEPTION 'identidad requerida'`. El conteo de intentos fallidos solo persiste cuando la llamada
-   no aborta; una excepción revierte también el incremento realizado dentro de esa llamada.
+   `RAISE EXCEPTION 'identidad requerida'`. Cada función protegida realiza su propio rechazo.
+
+`operador_actual()` devuelve `NULL` para un token inválido y no produce efectos secundarios. Los clientes
+pueden llamar `launch_control.operador_verificar(nombre_declarado)` para diagnóstico: devuelve JSONB
+`{ok, operator}` y, si se presentó un token inválido, agrega `identity.invalid_token` a `audit`. El nombre
+declarado se guarda solo como dato no confiable; ni el token ni su hash se guardan. La limitación de tasa,
+si se necesita, debe hacerse fuera de la base, en el futuro servidor MCP.
 
 Antes de `on`, cada operador debe actualizar su conector para fijar el token por sesión y confirmar que
 `operador_actual()` devuelve su nombre. Revisar `mission_events` y `audit` para `identity_unverified` en warn.
@@ -76,11 +86,7 @@ Rotar y entregar el valor por canal seguro; actualizar los conectores y verifica
 o `'off'`; luego revertir el código mediante el historial de migraciones. No se recomienda borrar tablas,
 eventos ni hashes como parte de una reversión.
 
-Cinco llamadas que presenten un token inválido y declaren el nombre de un operador habilitado bloquean sus
-tokens por 15 minutos; llamadas sin token nunca incrementan el contador. Una autenticación correcta o rotación
-limpia el contador. En modo `on`, la excepción revierte el conteo de esa llamada; para que el bloqueo persista,
-el rechazo debe ocurrir sin abortar la transacción (por ejemplo, usar `warn` durante la transición).
-No registrar tokens en errores ni auditoría.
+No se mantiene contador ni bloqueo por intentos fallidos. No registrar tokens en errores ni auditoría.
 
 ## Límite de confianza
 
