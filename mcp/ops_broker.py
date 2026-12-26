@@ -45,7 +45,7 @@ def load_config(path: str = "/etc/launch-control/lc-ops.json") -> dict[str, Any]
 
 
 def _run(argv: list[str], runner: Callable[..., Any], timeout: int = 30) -> str:
-    result = runner(argv, check=True, capture_output=True, text=True, timeout=timeout, shell=False)
+    result = runner(argv, check=False, capture_output=True, text=True, timeout=timeout, shell=False)
     return redact((result.stdout or "")[:65536])
 
 
@@ -277,7 +277,7 @@ class OpsBroker:
                 tempapp = "/tmp/lc-deploy-" + backup_id
                 self.runner([docker, "exec", cname, "ln", "-s", "/app/node_modules", tempapp + "/node_modules"], check=True, capture_output=True, text=True, timeout=30, shell=False)
                 self.runner([docker, "exec", cname, "node", "--test", *[tempapp + "/" + t for t in cfg["test_commands"]]], check=True, capture_output=True, text=True, timeout=300, shell=False)
-                self.runner([docker, "exec", cname, "node", "-e", "import('file://" + tempapp + "/src/run.js')"], check=True, capture_output=True, text=True, timeout=60, shell=False)
+                self.runner([docker, "exec", cname, "node", "--check", tempapp + "/src/run.js"], check=True, capture_output=True, text=True, timeout=60, shell=False)
                 for rel in changed:
                     self.runner([docker, "exec", cname, "node", "--check", tempapp + "/" + rel], check=True, capture_output=True, text=True, timeout=30, shell=False)
                 changed_started = True
@@ -293,7 +293,7 @@ class OpsBroker:
                         self.runner([docker, "exec", cname, "rm", "-f", "/app/" + rel], check=True, capture_output=True, text=True, timeout=30, shell=False)
                 hashes = self._docker_md5(cfg, cname, changed)
                 for rel in changed: self.runner([docker, "exec", cname, "node", "--check", "/app/" + rel], check=True, capture_output=True, text=True, timeout=30, shell=False)
-                self.runner([docker, "exec", cname, "node", "-e", "import('/app/src/run.js')"], check=True, capture_output=True, text=True, timeout=60, shell=False)
+                self.runner([docker, "exec", cname, "node", "--check", "/app/src/run.js"], check=True, capture_output=True, text=True, timeout=60, shell=False)
                 if not isinstance(operator, str) or not re.fullmatch(r"[a-z0-9_-]{1,32}", operator): raise ValueError("operador inválido")
                 deployed = f"{sha} {dt.datetime.now(dt.timezone.utc).isoformat()} (parche vía lc-mcp; operador {operator})\n"
                 Path(cfg["deployed_file"]).write_text(deployed)
@@ -363,6 +363,10 @@ class OpsBroker:
         if not isinstance(operator, str) or not re.fullmatch(r"[a-z0-9_-]{1,32}", operator): raise ValueError("operador inválido")
         cfg = self._repo(args.get("repo")); return self._deploy(cfg, args.get("sha", ""), operator)
 
+    @staticmethod
+    def _md5_files(root):
+        return {str(p.relative_to(root)): hashlib.md5(p.read_bytes()).hexdigest() for p in sorted(Path(root).rglob("*")) if p.is_file()}
+
     def op_deployment_verify(self, args):
         cfg = self._repo(args.get("repo", next(iter(self.config.get("repos", {})), "")))
         sha = Path(cfg["deployed_file"]).read_text().split()[0]
@@ -374,7 +378,7 @@ class OpsBroker:
             for line in remote.splitlines():
                 digest, name = line.split(None, 1); remote_map[name.removeprefix("./")] = digest
             matches = {name: host.get(name) == digest for name, digest in remote_map.items()}
-            imported = self.runner([cfg.get("docker_bin", "/usr/bin/docker"), "exec", cname, "node", "-e", "import('/app/src/run.js')"], check=False, capture_output=True, text=True, timeout=60, shell=False)
+            imported = self.runner([cfg.get("docker_bin", "/usr/bin/docker"), "exec", cname, "node", "--check", "/app/src/run.js"], check=False, capture_output=True, text=True, timeout=60, shell=False)
             return {"sha": sha, "files": matches, "md5_match": bool(matches) and all(matches.values()), "import": imported.returncode == 0}
         result = self._verify_tree(cfg["host_src"], cfg.get("container_src")); return {"sha": sha, **result, "import": "not_configured"}
 

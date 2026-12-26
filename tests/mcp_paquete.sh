@@ -61,8 +61,8 @@ out=io.StringIO()
 with contextlib.redirect_stdout(out): m.main(['alta','ana','operador'],runner=run)
 a,k=calls[-1]
 assert k['shell'] is False and k['check'] is True and a[:5]==['/usr/bin/psql',os.environ['STORE_URL'],'-X','-qAt','-v']
-assert a[-1].startswith('-c') is False
-sql=a[a.index('-c')+1]
+assert a[-2:]==['-f','-']
+sql=k['input']
 assert "INSERT INTO launch_control.mcp_operators" in sql and "token_hash" in sql
 assert "UPDATE launch_control.mcp_oauth_tokens SET revoked_at=now()" in sql
 assert "DELETE FROM launch_control.mcp_oauth_codes" in sql
