@@ -150,7 +150,7 @@ def make_handler(app,oauth=None,allow_static=False,clock=None,body_limit=65536):
    path=self._local()
    if oauth and path in ('/register','/token','/authorize'):
     try:
-     body=self._body(form=path=='/authorize')
+     body=self._body(form=path=='/authorize' or 'application/x-www-form-urlencoded' in self.headers.get('Content-Type','').lower())
      if path=='/register': self._json(201,oauth.register(body))
      elif path=='/token': self._json(200,oauth.token(body))
      else:
@@ -161,7 +161,7 @@ def make_handler(app,oauth=None,allow_static=False,clock=None,body_limit=65536):
    if path!='/mcp': self.send_error(404); return
    auth=self.headers.get('Authorization',''); bearer=auth[7:] if auth.startswith('Bearer ') else ''
    operator=oauth.authenticate(bearer) if oauth and bearer else (app.store.authenticate(bearer) if bearer else None)
-   if operator is None: self.send_response(401); self.send_header('WWW-Authenticate','Bearer'); self.end_headers(); return
+   if operator is None: self.send_response(401); self.send_header('WWW-Authenticate',('Bearer resource_metadata="'+oauth.origin+'/.well-known/oauth-protected-resource'+oauth.prefix+'"') if oauth else 'Bearer'); self.end_headers(); return
    try:
     n=int(self.headers.get('Content-Length','0'))
     if n<1 or n>body_limit: raise ValueError('tamaño JSON inválido')
