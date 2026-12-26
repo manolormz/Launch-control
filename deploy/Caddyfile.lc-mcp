@@ -1,0 +1,5 @@
+# Include this block inside the existing site block. Caddy removes /lc-mcp
+# before forwarding; the MCP server listens only on loopback.
+handle_path /lc-mcp/* {
+	reverse_proxy 127.0.0.1:8765
+}

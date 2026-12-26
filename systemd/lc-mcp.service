@@ -1,0 +1,33 @@
+[Unit]
+Description=Launch Control MCP server
+After=network.target
+
+[Service]
+Type=simple
+User=lc-mcp
+Group=lc-mcp
+WorkingDirectory=/opt/launch-control
+Environment=LC_MCP_PUBLIC_URL=https://127.0.0.1/lc-mcp
+EnvironmentFile=/etc/launch-control/lc-mcp.env
+ExecStart=/usr/bin/python3 -m mcp.main
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/lc-mcp
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+UMask=0077
+MemoryMax=512M
+TasksMax=64
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+
+[Install]
+WantedBy=multi-user.target

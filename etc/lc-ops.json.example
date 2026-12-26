@@ -1,4 +1,5 @@
 {
+  "approval": {"deploy": "none", "rollback": "none", "restart": "none"},
   "repos": {
     "postulador-mx": {
       "id": "postulador-mx",
