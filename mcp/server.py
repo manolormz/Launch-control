@@ -29,6 +29,7 @@ class MemoryStore:
         self.grants = grants
         self.data = data
         self.audit_rows: list[dict[str, Any]] = []
+        self.alert_rows: list[dict[str, Any]] = []
 
     def authenticate(self, bearer: str) -> str | None:
         digest = token_digest(bearer)
@@ -41,6 +42,9 @@ class MemoryStore:
     def audit(self, actor: str, action: str, scope: str, detail: dict[str, Any]) -> None:
         # Production implementation inserts into launch_control.audit.
         self.audit_rows.append({"actor": actor, "action": action, "scope": scope, "detail": detail})
+
+    def alert(self, operator: str, operation: str, project: str, detail: dict[str, Any]) -> None:
+        self.alert_rows.append({"operator": operator, "operation": operation, "project": project, **detail})
 
     def fleet_state(self, project: str) -> Any:
         return self.data["fleets"].get(project, [])
@@ -80,6 +84,10 @@ class PsqlStore(MemoryStore):
 
     def audit(self, actor: str, action: str, scope: str, detail: dict[str, Any]) -> None:
         self._query("INSERT INTO launch_control.audit(actor,action,scope,detail) VALUES (:'actor',:'action',:'scope',:'detail'::jsonb)", actor=actor, action=action, scope=scope, detail=json.dumps(detail, ensure_ascii=False))
+
+    def alert(self, operator: str, operation: str, project: str, detail: dict[str, Any]) -> None:
+        message = json.dumps({"operator": operator, "operation": operation, "project": project, **detail}, ensure_ascii=False)
+        self._query("INSERT INTO launch_control.alerts(severity,fleet_id,kind,message,delivered,acked) VALUES ('info',:'project',:'operation',:'message',false,false)", project=project, operation=operation, message=message)
 
     def fleet_state(self, project: str) -> Any:
         raw = self._query("SELECT coalesce(jsonb_agg(to_jsonb(f) ORDER BY fleet_id),'[]'::jsonb) FROM launch_control.fleets f WHERE project=:'project'", project=project)

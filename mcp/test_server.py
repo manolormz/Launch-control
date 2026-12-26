@@ -90,7 +90,7 @@ class MCPTests(unittest.TestCase):
         self.assertEqual(self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, "ana-token")[0], 200)
         _, body = self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, "ana-token")
         tools = json.loads(body)["result"]["tools"]
-        self.assertEqual(len(tools), 16)
+        self.assertEqual(len(tools), 13)
         self.assertEqual(sum(bool(t["annotations"]["readOnlyHint"]) for t in tools), 10)
 
 

@@ -16,8 +16,8 @@ import threading
 from pathlib import Path
 from typing import Any, Callable
 
-OPS = {"server_status", "containers_status", "container_logs", "deploy_plan", "deploy_execute",
-       "deployment_verify", "backups_list", "rollback_execute", "service_restart_execute"}
+OPS = {"server_status", "containers_status", "container_logs", "deploy_plan", "deploy_commit", "deploy_execute",
+       "deployment_verify", "backups_list", "rollback", "rollback_execute", "service_restart", "service_restart_execute"}
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 REDACT = [
     (re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic)\s+)[^\s,;]+"), r"\1[REDACTED]"),
@@ -69,7 +69,22 @@ class OpsBroker:
         if op not in OPS or not isinstance(args, dict): raise ValueError("operación inválida")
         args = dict(args)
         approval = args.pop("_approval", None)
-        if op in ("deploy_execute", "rollback_execute", "service_restart_execute"):
+        legacy_approval_ops = ("deploy_execute", "rollback_execute", "service_restart_execute")
+        policy_op = {"deploy_commit": "deploy", "rollback": "rollback", "service_restart": "restart"}.get(op)
+        if policy_op:
+            policy = self.config.get("approval", {}).get(policy_op, "none")
+            if policy not in ("none", "peer", "owner"): raise ValueError("política de aprobación inválida")
+            # peer/owner policy is closed until a durable approval row is supplied.
+            if policy != "none": raise PermissionError("aprobación requerida")
+            op = {"deploy_commit": "deploy_execute", "rollback": "rollback_execute", "service_restart": "service_restart_execute"}[op]
+        if op in legacy_approval_ops:
+            if policy_op and self.config.get("approval", {}).get(policy_op, "none") == "none":
+                approval = None
+            elif policy_op:
+                raise PermissionError("aprobación requerida")
+            else:
+                approval = approval
+        if op in legacy_approval_ops and not policy_op:
             if not isinstance(approval, dict) or not self.approval_lookup:
                 raise PermissionError("broker requiere consulta de aprobación")
             approval = self.approval_lookup(str(approval.get("id", "")))
@@ -165,7 +180,8 @@ class OpsBroker:
                 self._verify_tree(host, cfg.get("container_src"))
                 Path(cfg["deployed_file"]).write_text(sha + "\n")
                 (Path(cfg["backup_dir"]) / backup / "release.json").write_text(json.dumps({"sha": sha, "backup": backup}))
-                return {"status": "deployed", "sha": sha, "backup_id": backup}
+                return {"status": "deployed", "previous_sha": plan["current"], "sha": sha, "backup_id": backup,
+                        "rollback": "rollback(repo, backup_id)"}
             except Exception as exc:
                 if replaced:
                     saved = Path(cfg["backup_dir"]) / backup

@@ -69,16 +69,12 @@ class OpsTests(unittest.TestCase):
         app = OpsApplication(broker, apps, Grants())
         plan = app.dispatch("ana", "deploy_plan", {"repo": "postulador-mx", "sha": new})
         self.assertTrue(plan["on_branch"]); self.assertTrue(plan["patch_clean"])
-        pending = app.dispatch("ana", "deploy_request", {"repo": "postulador-mx", "sha": new, "reason": "actualización probada"})
-        self.assertEqual(pending["status"], "pendiente")
-        row = apps.rows[pending["approval_id"]]; row.update(status="approved", decided_by="owner")
-        rows[pending["approval_id"]] = row
-        result = app.dispatch("ana", "deploy_execute", {"approval_id": pending["approval_id"]})
+        result = app.dispatch("ana", "deploy_commit", {"repo": "postulador-mx", "sha": new})
         self.assertEqual(result["status"], "deployed")
         self.assertEqual(deployed.read_text().strip(), new)
         self.assertTrue(broker.op_deployment_verify({})["md5_match"])
         backup = result["backup_id"]
-        broker.op_rollback_execute({"backup_id": backup})
+        app.dispatch("ana", "rollback", {"repo": "postulador-mx", "backup_id": backup})
         self.assertEqual(deployed.read_text().strip(), old)
 
     def test_approval_owner_payload_expiry_and_reuse(self):
@@ -95,6 +91,15 @@ class OpsTests(unittest.TestCase):
     def test_repo_not_allowlisted(self):
         broker = OpsBroker({"repos": {}})
         with self.assertRaises(ValueError): broker.op_deploy_plan({"repo": "other", "sha": "a" * 40})
+
+    def test_policy_defaults_to_none_and_peer_owner_fail_closed(self):
+        tmp, cfg, runner, old, new, *_ = self._fixture(); self.addCleanup(tmp.cleanup)
+        broker = OpsBroker(cfg, runner)
+        result = broker.call("deploy_commit", {"repo": "postulador-mx", "sha": new})
+        self.assertEqual(result["status"], "deployed")
+        for policy in ("peer", "owner"):
+            cfg["approval"] = {"deploy": policy}
+            with self.assertRaises(PermissionError): broker.call("deploy_commit", {"repo": "postulador-mx", "sha": old})
 
     def test_expired_approval_and_failed_test_leave_host_untouched(self):
         tmp, cfg, runner, old, new, host, container, deployed = self._fixture([["/bin/false"]]); self.addCleanup(tmp.cleanup)

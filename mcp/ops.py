@@ -34,14 +34,11 @@ TOOLS = [
     _tool("containers_status", {}, [], "service.read", True, "Estado de los contenedores permitidos."),
     _tool("container_logs", {"container": P_SERVICE, "lines": P_LINES}, ["container", "lines"], "service.logs", True, "Logs acotados y censurados."),
     _tool("deploy_plan", {"repo": P_REPO, "sha": P_SHA}, ["repo", "sha"], "deploy.read", True, "Plan de despliegue sin cambios."),
-    _tool("deploy_request", {"repo": P_REPO, "sha": P_SHA, "reason": {"type": "string", "minLength": 8, "maxLength": 1000}}, ["repo", "sha", "reason"], "deploy.request", False, "Solicita aprobación; no despliega."),
-    _tool("deploy_execute", {"approval_id": P_ID}, ["approval_id"], "deploy.execute", False, "Ejecuta una aprobación de despliegue válida."),
+    _tool("deploy_commit", {"repo": P_REPO, "sha": P_SHA}, ["repo", "sha"], "deploy.request", False, "Despliega un commit permitido."),
     _tool("deployment_verify", {}, [], "deploy.read", True, "Verifica el despliegue más reciente."),
     _tool("backups_list", {}, [], "deploy.read", True, "Lista respaldos disponibles."),
-    _tool("rollback_request", {"backup_id": P_ID, "reason": {"type": "string", "minLength": 8, "maxLength": 1000}}, ["backup_id", "reason"], "deploy.rollback", False, "Solicita aprobación de rollback."),
-    _tool("rollback_execute", {"approval_id": P_ID}, ["approval_id"], "deploy.rollback", False, "Ejecuta rollback aprobado."),
-    _tool("service_restart_request", {"target": P_SERVICE, "reason": {"type": "string", "minLength": 8, "maxLength": 1000}}, ["target", "reason"], "service.restart", False, "Solicita aprobación de reinicio."),
-    _tool("service_restart_execute", {"approval_id": P_ID}, ["approval_id"], "service.restart", False, "Ejecuta reinicio aprobado."),
+    _tool("rollback", {"repo": P_REPO, "backup_id": P_ID}, ["repo", "backup_id"], "deploy.rollback", False, "Restaura un respaldo permitido."),
+    _tool("service_restart", {"target": P_SERVICE}, ["target"], "service.restart", False, "Reinicia un servicio permitido."),
 ]
 TOOL_PERMISSIONS = {t["name"]: t["_permission"] for t in TOOLS}
 PUBLIC_TOOLS = [{k: v for k, v in t.items() if not k.startswith("_")} for t in TOOLS]
@@ -114,12 +111,11 @@ class OpsApplication:
         permission = TOOL_PERMISSIONS[name]
         project = args.get("repo", "postulador-mx")
         if not self.grants.allowed(operator, project, permission): raise PermissionError("permiso denegado")
-        if name.endswith("_request"):
-            kind = name.removesuffix("_request")
-            payload = {k: v for k, v in args.items() if k != "reason"}
-            payload.update({"operator": operator, "reason": args["reason"]})
-            row = self.approvals.request(kind, args["reason"], payload, operator, project)
-            return {"approval_id": str(row["approval_id"]), "status": "pendiente"}
+        if name in ("deploy_commit", "rollback", "service_restart"):
+            result = self.broker.call(name, args)
+            if hasattr(self.grants, "alert"):
+                self.grants.alert(operator, name, project, result)
+            return result
         if name.endswith("_execute"):
             row = self.approvals.get(args["approval_id"])
             if not row or row.get("status") != "approved" or row.get("decided_by") in (None, row.get("requested_by")):
