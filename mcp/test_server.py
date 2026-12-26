@@ -24,7 +24,7 @@ class MCPTests(unittest.TestCase):
              "missions": [{"mission_id": 9, "project": "kentra", "status": "running"}]})
         self.executor = FakeExecutor()
         self.app = MCPApplication(self.store, self.executor)
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app))
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app, allow_static=True))
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True); self.thread.start()
         self.port = self.httpd.server_address[1]
 
