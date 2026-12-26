@@ -173,6 +173,12 @@ def main(argv):
     staged = state / 'input'
     staged.mkdir(mode=0o700)
     safe_copy(src, staged)
+    # La credencial del motor NO se entrega con LoadCredential (quedaría legible en /run/credentials
+    # durante toda la unidad): se deja en el estado privado para que el agente pueda retirarla.
+    cred = state / 'cred'
+    cred.mkdir(mode=0o700)
+    copy_regular_nofollow(AUTH, cred / 'auth.json', MAX_FILE)
+    os.chmod(cred / 'auth.json', 0o600)
     netprops = (['--property=IPAddressDeny=any'] + api_allow_args()) if argv[4] == 'offline' else ['--property=IPAddressDeny=any', '--property=IPAddressAllow=any']
     # Prompt and input become owned by the unit's dynamic UID through StateDirectory.
     unitargs = ['/usr/bin/systemd-run', '--system', '--wait', '--pipe', '--collect', '--quiet', '--unit=' + unit,
@@ -182,7 +188,6 @@ def main(argv):
       '--property=PrivateTmp=yes', '--property=PrivateDevices=yes', '--property=SupplementaryGroups=',
       '--property=InaccessiblePaths=/etc/launch-control /home/atalaya /opt /mnt -/srv /var/run/docker.sock -/run/containerd -/run/docker -/run/dbus/system_bus_socket /run/lc-mission-broker.sock',
       '--property=ProtectProc=invisible',
-      '--property=LoadCredential=auth.json:' + str(AUTH),
       '--property=MemoryMax=2G', '--property=CPUQuota=200%', '--property=TasksMax=128',
       '--property=RuntimeMaxSec=' + str(duration), '--property=KillMode=control-group',
       '--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK', '--property=RestrictNamespaces=user mnt pid net ipc uts',
@@ -192,7 +197,7 @@ def main(argv):
       '--setenv=CODEX_HOME=/var/lib/lc-mission-run/' + ident + '/codex-home',
       AGENT, '--stage', '/var/lib/lc-mission-run/' + ident + '/input', '--work', '/var/lib/lc-mission-run/' + ident + '/work',
       '--state', '/var/lib/lc-mission-run/' + ident, '--codex', DEST_CODEX, '--sandbox', argv[6], '--network', argv[4],
-      '--credential-mode', credential_mode]
+      '--credential-mode', credential_mode, '--credentials', '/var/lib/lc-mission-run/' + ident + '/cred']
     result = subprocess.run(unitargs, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
     work = state / 'work'
     if work.is_dir() and not work.is_symlink():
