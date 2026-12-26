@@ -74,8 +74,8 @@ class PsqlApprovalAdapter(ApprovalAdapter):
     def _query(self, sql: str, **vars: str) -> str:
         argv = ["/usr/bin/psql", self.store_url, "-X", "-qAt", "-v", "ON_ERROR_STOP=1"]
         for key, value in vars.items(): argv += ["-v", key + "=" + value]
-        argv += ["-c", sql]
-        return subprocess.run(argv, check=True, capture_output=True, text=True, timeout=8, shell=False).stdout.strip()
+        argv += ["--file", "-"]  # psql no interpola variables con -c
+        return subprocess.run(argv, input=sql, check=True, capture_output=True, text=True, timeout=8, shell=False).stdout.strip()
     def request(self, kind, summary, payload, requested_by, project):
         raw = self._query("SELECT launch_control.pedir_aprobacion(:'kind', :'summary', '', :'payload'::jsonb, :'actor', :'project')",
                           kind=kind, summary=summary, payload=json.dumps(payload, separators=(",", ":")), actor=requested_by, project=project)

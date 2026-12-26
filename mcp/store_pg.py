@@ -15,8 +15,8 @@ class PostgresStore:
         for k,v in vars.items():
             if not k.isidentifier(): raise ValueError("variable SQL inválida")
             argv += ["-v", k+"="+str(v)]
-        argv += ["-c",sql]
-        return self.run(argv,check=True,capture_output=True,text=True,timeout=8,shell=False).stdout.strip()
+        argv += ["--file","-"]  # psql no interpola variables con -c
+        return self.run(argv,input=sql,check=True,capture_output=True,text=True,timeout=8,shell=False).stdout.strip()
     def _json(self, sql: str, **v: str):
         raw=self.query(sql,**v); return json.loads(raw or "null")
     def authenticate(self, token: str): return self.query("SELECT operator_id FROM launch_control.mcp_operators WHERE active AND token_hash=:'digest' LIMIT 1",digest=hashlib.sha256(token.encode()).hexdigest()) or None

@@ -493,7 +493,7 @@ def main() -> int:
     def approval_lookup(approval_id: str):
         if not re.fullmatch(r"[1-9][0-9]{0,17}", approval_id) or not store_url: return None
         sql = "SELECT coalesce((SELECT jsonb_build_object('approval_id',approval_id,'kind',kind,'payload',payload,'requested_by',requested_by,'project',project,'status',status,'decided_by',decided_by,'expires_at',expires_at) FROM launch_control.approvals WHERE approval_id=:'id'::bigint),'null'::jsonb)"
-        result = subprocess.run(["/usr/bin/psql", store_url, "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-v", "id=" + approval_id, "-c", sql], check=True, capture_output=True, text=True, timeout=8, shell=False)
+        result = subprocess.run(["/usr/bin/psql", store_url, "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-v", "id=" + approval_id, "-f", "-"], input=sql, check=True, capture_output=True, text=True, timeout=8, shell=False)
         return json.loads(result.stdout)
     broker = OpsBroker(json.loads(Path(path).read_text()), approval_lookup=approval_lookup)
     return serve_stdio(broker)

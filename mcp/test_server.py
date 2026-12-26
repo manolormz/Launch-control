@@ -91,8 +91,8 @@ class MCPTests(unittest.TestCase):
   db=PostgresStore('postgresql://not-real/db',run=fake)
   db.allowed("op'; DROP TABLE x",'p','fleet.read')
   db.alert('op','fleet_set','kentra','completado',{'fleet_id':'k'})
-  argv,kw=seen[0]; self.assertFalse(kw['shell']); self.assertEqual(kw['timeout'],8); self.assertEqual(argv[-1],"SELECT EXISTS(SELECT 1 FROM launch_control.mcp_grants WHERE operator_id=:'actor' AND active AND operation=:'operation' AND (project=:'project' OR project='*'))"); self.assertIn("actor=op'; DROP TABLE x",argv)
-  sql_alert=seen[1][0][-1]; self.assertEqual(sql_alert,"INSERT INTO launch_control.alerts(severity,fleet_id,kind,message,delivered,acked) VALUES ('info',:'fleet_id','mcp_operation',:'message',false,false)"); self.assertIn('fleet_id=k',seen[1][0]); self.assertTrue(any(x.startswith('message=Operador op: fleet_set en proyecto kentra') for x in seen[1][0]))
+  argv,kw=seen[0]; self.assertFalse(kw['shell']); self.assertEqual(kw['timeout'],8); self.assertEqual(kw['input'],"SELECT EXISTS(SELECT 1 FROM launch_control.mcp_grants WHERE operator_id=:'actor' AND active AND operation=:'operation' AND (project=:'project' OR project='*'))"); self.assertIn("actor=op'; DROP TABLE x",argv)
+  sql_alert=seen[1][1]['input']; self.assertEqual(sql_alert,"INSERT INTO launch_control.alerts(severity,fleet_id,kind,message,delivered,acked) VALUES ('info',:'fleet_id','mcp_operation',:'message',false,false)"); self.assertIn('fleet_id=k',seen[1][0]); self.assertTrue(any(x.startswith('message=Operador op: fleet_set en proyecto kentra') for x in seen[1][0]))
 
  def test_psql_fixed_mission_and_request_sql(self):
   seen=[]
@@ -101,16 +101,16 @@ class MCPTests(unittest.TestCase):
   db=PostgresStore('postgresql://not-real/db',run=fake)
   args={'project':'kentra','title':'t','prompt':'p'}
   db.write('mission_create','mcp-operator',args)
-  argv,kw=seen[-1]; self.assertFalse(kw['shell']); self.assertEqual(argv[-1],"SELECT launch_control.mision_crear(:'project',:'title',:'prompt',:'actor',NULLIF(:'acceptance',''),:'priority'::int,:'max_minutes'::int,:'max_attempts'::int,:'sandbox',NULL,NULLIF(:'idempotency_key',''))")
+  argv,kw=seen[-1]; self.assertFalse(kw['shell']); self.assertEqual(kw['input'],"SELECT launch_control.mision_crear(:'project',:'title',:'prompt',:'actor',NULLIF(:'acceptance',''),:'priority'::int,:'max_minutes'::int,:'max_attempts'::int,:'sandbox',NULL,NULLIF(:'idempotency_key',''))")
   self.assertIn('actor=mcp-operator',argv); self.assertIn('prompt=p',argv)
   db.request_consume(22,'second-operator','kentra')
-  argv,kw=seen[-1]; self.assertEqual(argv[-1],"WITH expired AS (UPDATE launch_control.mcp_requests SET status='expired' WHERE id=:'id'::bigint AND project=:'project' AND status='pending' AND requested_by<>:'actor' AND expires_at<=now() RETURNING id) UPDATE launch_control.mcp_requests SET status='used',confirmed_by=:'actor',used_at=now() WHERE id=:'id'::bigint AND project=:'project' AND status='pending' AND requested_by<>:'actor' AND expires_at>now() RETURNING jsonb_build_object('_operation',operation,'_payload',payload,'_project',project)")
+  argv,kw=seen[-1]; self.assertEqual(kw['input'],"WITH expired AS (UPDATE launch_control.mcp_requests SET status='expired' WHERE id=:'id'::bigint AND project=:'project' AND status='pending' AND requested_by<>:'actor' AND expires_at<=now() RETURNING id) UPDATE launch_control.mcp_requests SET status='used',confirmed_by=:'actor',used_at=now() WHERE id=:'id'::bigint AND project=:'project' AND status='pending' AND requested_by<>:'actor' AND expires_at>now() RETURNING jsonb_build_object('_operation',operation,'_payload',payload,'_project',project)")
   self.assertIn('actor=second-operator',argv); self.assertIn('id=22',argv); self.assertIn('project=kentra',argv)
   db.read('mission_status',{'project':'kentra','mission_id':22})
-  argv,kw=seen[-1]; self.assertEqual(argv[-1],"SELECT CASE WHEN EXISTS(SELECT 1 FROM launch_control.missions WHERE mission_id=:'id'::bigint AND project=:'project') THEN launch_control.mision_estado(:'id'::bigint,false) ELSE 'null'::jsonb END")
+  argv,kw=seen[-1]; self.assertEqual(kw['input'],"SELECT CASE WHEN EXISTS(SELECT 1 FROM launch_control.missions WHERE mission_id=:'id'::bigint AND project=:'project') THEN launch_control.mision_estado(:'id'::bigint,false) ELSE 'null'::jsonb END")
   self.assertIn('id=22',argv); self.assertIn('project=kentra',argv)
   db.owner_request('mission_create','kentra',{'project':'kentra','title':'t','prompt':'p'},'mcp-operator')
-  argv,kw=seen[-1]; self.assertIn("launch_control.pedir_aprobacion(:'operation',:'summary','',:'payload'::jsonb,:'actor',:'project')",argv[-1]); self.assertIn('actor=mcp-operator',argv)
+  argv,kw=seen[-1]; self.assertIn("launch_control.pedir_aprobacion(:'operation',:'summary','',:'payload'::jsonb,:'actor',:'project')",kw['input']); self.assertIn('actor=mcp-operator',argv)
   self.assertTrue(any(x.startswith('payload={"operation":"mission_create","operator":"mcp-operator"') for x in argv))
 
 if __name__=='__main__': unittest.main()

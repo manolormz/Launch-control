@@ -45,10 +45,10 @@ def main(argv=None, runner=subprocess.run):
         else:
             sql = "INSERT INTO launch_control.mcp_grants(operator_id,project,operation,active) VALUES (:'op',:'project',:'operation',true) ON CONFLICT(operator_id,project,operation) DO UPDATE SET active=true"
     for v in vars: args += ["-v", v]
-    args += ["-c", sql]
+    args += ["-f", "-"]  # psql no interpola variables con -c
     # Password-bearing DB URL is passed as argv by psql's documented interface, never logged.
     try:
-        runner(args, check=True, capture_output=True, text=True, timeout=30, shell=False)
+        runner(args, input=sql, check=True, capture_output=True, text=True, timeout=30, shell=False)
     except Exception:
         p.exit(1, "lc-mcp-operador: psql falló; se omiten detalles para proteger STORE_URL\n")
     if a.action in ("alta", "rotar"): sys.stdout.write(token + "\n")
