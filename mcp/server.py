@@ -8,6 +8,12 @@ import os
 import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
+from urllib.parse import parse_qs, urlparse
+from html import escape
+try:
+    from .oauth import OAuthServer, MemoryOAuthStore
+except ImportError:  # direct script execution
+    from oauth import OAuthServer, MemoryOAuthStore
 
 
 def token_digest(token: str) -> str:
@@ -179,17 +185,36 @@ class MCPApplication:
             raise
 
 
-def make_handler(app: MCPApplication) -> type[BaseHTTPRequestHandler]:
+def make_handler(app: MCPApplication, oauth: OAuthServer | None = None, allow_static: bool = False) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         server_version = "lc-mcp/0.1"
         def do_POST(self):
-            if self.path != "/mcp":
+            path = urlparse(self.path).path
+            if oauth and path == oauth.prefix + "/register":
+                try: self._json(201, oauth.register(self._body()))
+                except ValueError as exc: self._oauth_error(str(exc))
+                return
+            if oauth and path == oauth.prefix + "/token":
+                try: self._json(200, oauth.token(self._body()))
+                except ValueError as exc: self._oauth_error(str(exc))
+                return
+            if oauth and path == oauth.prefix + "/authorize":
+                try:
+                    form = self._body(form=True)
+                    dest = oauth.authorize_post(form.get("csrf", ""), form.get("operator_token", ""))
+                    self.send_response(303); self.send_header("Location", dest); self.end_headers()
+                except ValueError: self._html(400, "Autorización no válida")
+                return
+            if path != (oauth.prefix + "/mcp" if oauth else "/mcp"):
                 self.send_error(404); return
             auth = self.headers.get("Authorization", "")
             bearer = auth[7:] if auth.startswith("Bearer ") else ""
-            operator = app.store.authenticate(bearer) if bearer else None
+            operator = oauth.authenticate(bearer) if oauth and bearer else None
+            if operator is None and allow_static and bearer: operator = app.store.authenticate(bearer)
             if operator is None:
-                self.send_response(401); self.send_header("WWW-Authenticate", "Bearer"); self.end_headers(); return
+                self.send_response(401); challenge = 'Bearer'
+                if oauth: challenge += ', resource_metadata="' + oauth.base + '/.well-known/oauth-protected-resource"'
+                self.send_header("WWW-Authenticate", challenge); self.end_headers(); return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 if length < 1 or length > 65536:
@@ -216,6 +241,37 @@ def make_handler(app: MCPApplication) -> type[BaseHTTPRequestHandler]:
             data = json.dumps(body, ensure_ascii=False).encode()
             self.send_response(status); self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+        def _body(self, form=False):
+            n = int(self.headers.get("Content-Length", "0"))
+            if n > 16384: raise ValueError("invalid_request")
+            raw = self.rfile.read(n).decode()
+            if form: return {k:v[0] for k,v in parse_qs(raw).items()}
+            value = json.loads(raw)
+            if not isinstance(value, dict): raise ValueError("invalid_request")
+            return value
+        def _oauth_error(self, error):
+            data = json.dumps({"error": error if error in ("invalid_grant", "invalid_client_metadata", "invalid_redirect_uri", "registration_limit", "temporarily_unavailable", "unsupported_grant_type", "invalid_request", "access_denied") else "invalid_request"}).encode()
+            self.send_response(400); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+        def _html(self, status, message):
+            data = ("<!doctype html><meta charset=utf-8><title>Launch Control</title><p>"+escape(message)+"</p>").encode()
+            self.send_response(status); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(data))); self._security(); self.end_headers(); self.wfile.write(data)
+        def _security(self):
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'")
+            self.send_header("X-Content-Type-Options", "nosniff"); self.send_header("Referrer-Policy", "no-referrer"); self.send_header("Cache-Control", "no-store")
+        def do_GET(self):
+            if not oauth: self.send_error(404); return
+            path = urlparse(self.path).path
+            if path == oauth.prefix + "/.well-known/oauth-protected-resource": self._json(200, oauth.resource_metadata); return
+            if path == oauth.prefix + "/.well-known/oauth-authorization-server": self._json(200, oauth.server_metadata); return
+            if path == oauth.prefix + "/authorize":
+                try:
+                    q = {k:v[0] for k,v in parse_qs(urlparse(self.path).query).items()}
+                    csrf = oauth.begin(q, self.client_address[0])
+                    body = ('<!doctype html><meta charset=utf-8><title>Launch Control</title><h1>Autorizar MCP</h1><form method="post" action="'+oauth.prefix+'/authorize"><input type="hidden" name="csrf" value="'+escape(csrf, quote=True)+'"><label>Token personal <input type="password" name="operator_token" required autocomplete="off"></label><button>Autorizar</button></form>').encode()
+                    self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(body))); self._security(); self.end_headers(); self.wfile.write(body)
+                except ValueError: self._html(400, "Solicitud no válida")
+                return
+            self.send_error(404)
         def log_message(self, fmt, *args):
             # Never log headers, bodies, query strings, or tokens.
             return
@@ -223,4 +279,9 @@ def make_handler(app: MCPApplication) -> type[BaseHTTPRequestHandler]:
 
 
 def serve(host: str, port: int, app: MCPApplication) -> None:
-    ThreadingHTTPServer((host, port), make_handler(app)).serve_forever()
+    store = MemoryOAuthStore()
+    store.operator_check = app.store.authenticate
+    store.operator_check_for_id = lambda operator: operator in app.store.token_hashes
+    public = os.environ.get("LC_MCP_PUBLIC_URL")
+    oauth = OAuthServer(store, public) if public else None
+    ThreadingHTTPServer((host, port), make_handler(app, oauth, os.environ.get("LC_MCP_ALLOW_STATIC_BEARER") == "1")).serve_forever()
