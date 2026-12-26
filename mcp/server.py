@@ -224,3 +224,5 @@ def make_handler(app: MCPApplication) -> type[BaseHTTPRequestHandler]:
 
 def serve(host: str, port: int, app: MCPApplication) -> None:
     ThreadingHTTPServer((host, port), make_handler(app)).serve_forever()
+
+from ops import register_tools; register_tools(MCPApplication, TOOLS)

@@ -1,0 +1,13 @@
+[Unit]
+Description=Socket for typed Launch Control operations broker
+
+[Socket]
+ListenStream=/run/lc-ops-broker.sock
+SocketUser=root
+SocketGroup=lc-mcp
+SocketMode=0660
+Accept=yes
+MaxConnections=16
+
+[Install]
+WantedBy=sockets.target

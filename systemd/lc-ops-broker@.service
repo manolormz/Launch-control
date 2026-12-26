@@ -1,0 +1,26 @@
+[Unit]
+Description=Privileged typed Launch Control operations broker connection
+After=systemd-user-sessions.service
+
+[Service]
+Type=exec
+User=root
+Group=root
+ExecStart=/opt/launch-control/bin/lc-ops-broker --socket
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/postulador-mx /var/lib/lc-ops-backups
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+PrivateDevices=true
+MemoryMax=1G
+CPUQuota=100%
+TasksMax=64
+RuntimeMaxSec=600
+KillMode=control-group

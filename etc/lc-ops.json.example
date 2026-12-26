@@ -1,0 +1,19 @@
+{
+  "repos": {
+    "postulador-mx": {
+      "id": "postulador-mx",
+      "checkout": "/home/atalaya/claude/postulador-mx",
+      "branch": "main",
+      "deployed_file": "/opt/postulador-mx/DEPLOYED",
+      "host_src": "/opt/postulador-mx/src",
+      "container_src": "/var/lib/lc-ops-sim/postulador-mx/container-src",
+      "backup_dir": "/var/lib/lc-ops-backups/postulador-mx",
+      "stage_dir": "/var/lib/lc-ops-stage",
+      "test_commands": []
+    }
+  },
+  "containers": {
+    "postulador-mx": {"name": "postulador-mx-postulador-1", "host_deployed": "/opt/postulador-mx/DEPLOYED"}
+  },
+  "services": {"lc-mcp.service": {"enabled": true, "active": true}}
+}
