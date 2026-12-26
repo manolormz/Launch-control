@@ -104,7 +104,9 @@ class IsolationCheckTests(unittest.TestCase):
             readable = Path(tmp) / "visible"
             readable.write_text("canary")
             self.assertEqual(agent.check_hidden([str(readable)]), "path-accessible:" + str(readable))
-            self.assertEqual(agent.check_other_state(tmp), "other-state-listable")
+            (Path(tmp) / "m2-a1").mkdir()
+            self.assertEqual(agent.check_other_state(tmp, own="m1-a1"), "other-state-accessible:m2-a1")
+            self.assertIsNone(agent.check_other_state(tmp, own="m2-a1"))
         self.assertEqual(agent.check_environment({"MY_TOKEN": "x"}), "sensitive-environment")
         class Connected:
             def close(self): pass
