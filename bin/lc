@@ -9,14 +9,15 @@
 #                                     da de alta una flota nueva y la enciende
 #   lc rm <fleet>                     apaga y da de baja una flota
 set -uo pipefail
-LCDIR=/etc/launch-control
+LCDIR="${LC_DIR:-/etc/launch-control}"
 STORE_URL=""; [ -f "$LCDIR/store.env" ] && STORE_URL="$(grep -E '^STORE_URL=' "$LCDIR/store.env" | head -1 | cut -d= -f2- | tr -d '"')"
 PSQL="$(command -v psql || echo /usr/bin/psql)"
-sq(){ timeout 15 "$PSQL" "$STORE_URL" -tAc "$1"; }
+sq(){ [ -n "$STORE_URL" ] || return 1; timeout 10 env PGCONNECT_TIMEOUT=5 "$PSQL" -w "$STORE_URL" -tAc "$1" </dev/null; }
 live(){ local m="$1" p c=0; [ -n "$m" ] || { echo 0; return; }; for p in $(pgrep -x codex 2>/dev/null); do tr '\0' ' ' </proc/$p/cmdline 2>/dev/null | grep -qF "$m" && c=$((c+1)); done; echo "$c"; }
 cmd="${1:-status}"; shift || true
 case "$cmd" in
   status)
+    [ -n "$STORE_URL" ] || { echo "falta STORE_URL en $LCDIR/store.env" >&2; exit 1; }
     gk="$(sq "select coalesce(bool_or(kill),false) from launch_control.flags where scope='global'")"
     [ -f "$LCDIR/STOP" ] && stopf="SI" || stopf="no"
     echo "== Launch Control ==  kill_global=$gk  STOP_file=$stopf"
@@ -27,18 +28,21 @@ case "$cmd" in
       printf "%-20s %-10s %4s %4s %4s %4s %5s  %s\n" "$fid" "$proj" "$des" "$max" "$cap" "$(live "$m")" "$en" "$kl"
     done < <(sq "select fleet_id,project,desired_n,max_n,coalesce(health_cap,max_n),enabled,coalesce((select bool_or(kill) from launch_control.flags where kill and scope in ('global','project:'||f.project)),false) from launch_control.fleets f order by fleet_id")
     ;;
-  set)    sq "update launch_control.fleets set desired_n=$2, updated_at=now() where fleet_id='$1'" >/dev/null && echo "ok: $1 desired_n=$2";;
-  enable) sq "update launch_control.fleets set enabled=true, updated_at=now() where fleet_id='$1'" >/dev/null && echo "ok: $1 enabled";;
-  disable)sq "update launch_control.fleets set enabled=false, updated_at=now() where fleet_id='$1'" >/dev/null && echo "ok: $1 disabled";;
-  kill)   sq "insert into launch_control.flags(scope,kill) values('global',true) on conflict (scope) do update set kill=true, updated_at=now()" >/dev/null; sudo touch "$LCDIR/STOP"; echo "KILL GLOBAL ACTIVO (+STOP). Todos los supervisores bajan a 0.";;
-  resume) sq "update launch_control.flags set kill=false, updated_at=now() where scope='global'" >/dev/null; sudo rm -f "$LCDIR/STOP"; echo "reanudado (kill global off, STOP quitado)";;
+  set)    [ "$#" -ge 2 ] || { echo "uso: lc set <fleet> <n>" >&2; exit 2; }; [[ "$2" =~ ^[0-9]+$ ]] || { echo "n debe ser entero no negativo" >&2; exit 2; }; sq "update launch_control.fleets set desired_n=$2, updated_at=now() where fleet_id='$1'" >/dev/null && echo "ok: $1 desired_n=$2";;
+  enable) [ "$#" -ge 1 ] || { echo "uso: lc enable <fleet>" >&2; exit 2; }; sq "update launch_control.fleets set enabled=true, updated_at=now() where fleet_id='$1'" >/dev/null && echo "ok: $1 enabled";;
+  disable)[ "$#" -ge 1 ] || { echo "uso: lc disable <fleet>" >&2; exit 2; }; sq "update launch_control.fleets set enabled=false, updated_at=now() where fleet_id='$1'" >/dev/null && echo "ok: $1 disabled";;
+  kill)   sq "insert into launch_control.flags(scope,kill) values('global',true) on conflict (scope) do update set kill=true, set_at=now()" >/dev/null; sudo touch "$LCDIR/STOP"; echo "KILL GLOBAL ACTIVO (+STOP). Todos los supervisores bajan a 0.";;
+  resume) sq "update launch_control.flags set kill=false, set_at=now() where scope='global'" >/dev/null; sudo rm -f "$LCDIR/STOP"; echo "reanudado (kill global off, STOP quitado)";;
   add)
+    [ "$#" -ge 5 ] || { echo "uso: lc add <fleet> <project> <nmax> <match> <launcher> [preloop]" >&2; exit 2; }
+    [[ "$3" =~ ^[1-9][0-9]*$ ]] || { echo "nmax debe ser entero positivo" >&2; exit 2; }
     fid="$1"; proj="$2"; nmax="$3"; match="$4"; launch="$5"; preloop="${6:-}"
     { echo "PROJECT=$proj"; echo "NMAX=$nmax"; echo "MATCH=$match"; echo "LAUNCH=$launch"; [ -n "$preloop" ] && echo "PRELOOP=$preloop"; } | sudo tee "$LCDIR/fleets/$fid.conf" >/dev/null
     sq "insert into launch_control.fleets(fleet_id,project,desired_n,max_n,enabled,health_cap) values('$fid','$proj',0,$nmax,true,$nmax) on conflict (fleet_id) do update set project=excluded.project,max_n=excluded.max_n" >/dev/null
     sudo systemctl enable --now "lc-fleet@$fid" >/dev/null 2>&1
     echo "alta: $fid (project=$proj, nmax=$nmax). desired_n=0. Súbelo con: lc set $fid <n>";;
   rm)
+    [ "$#" -ge 1 ] || { echo "uso: lc rm <fleet>" >&2; exit 2; }
     fid="$1"
     sq "update launch_control.fleets set enabled=false, desired_n=0, updated_at=now() where fleet_id='$fid'" >/dev/null
     sudo systemctl disable --now "lc-fleet@$fid" >/dev/null 2>&1

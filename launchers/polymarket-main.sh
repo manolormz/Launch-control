@@ -18,7 +18,7 @@ for pf in $(ls "$AG/prompts"/full-*.md 2>/dev/null | sort -t- -k2 -n); do
   cl="$(sq "insert into launch_control.claims(fleet_id,mission,claimed_by,status) values('polymarket-main','$name','supervisor','active') on conflict (fleet_id,mission) where status='active' do nothing returning claim_id")"
   [ -z "$cl" ] && continue
   sq "insert into launch_control.runs(fleet_id,started_at,note) values('polymarket-main',now(),'$name')" >/dev/null
-  setsid env PROXY_URL="$PX" "$CODEX" exec --skip-git-repo-check -C "$AG/$repo" --dangerously-bypass-approvals-and-sandbox -c tools.web_search=true -o "$final" - <"$pf" >"$AG/logs/$name.log" 2>&1 &
+  setsid env PROXY_URL="$PX" "$CODEX" exec --ignore-user-config -s workspace-write -c sandbox_workspace_write.network_access=false --skip-git-repo-check -C "$AG/$repo" -o "$final" - <"$pf" >"$AG/logs/$name.log" 2>&1 &
   exit 0
 done
 exit 1

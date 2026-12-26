@@ -124,18 +124,18 @@ def cmd_toggle(chat_id, args, on):
 
 def cmd_kill(chat_id, args):
     dbx("insert into launch_control.flags(scope,kill) values('global',true) "
-        "on conflict (scope) do update set kill=true, updated_at=now()")
+        "on conflict (scope) do update set kill=true, set_at=now()")
     return send(chat_id, "🛑 <b>KILL GLOBAL</b> activo. Todas las flotas bajan a 0.")
 
 
 def cmd_resume(chat_id, args):
-    dbx("update launch_control.flags set kill=false, updated_at=now() where scope='global'")
+    dbx("update launch_control.flags set kill=false, set_at=now() where scope='global'")
     return send(chat_id, "▶️ Reanudado (kill global off).")
 
 
 def cmd_alerts(chat_id, args):
-    rows = db("select to_char(created_at,'MM-DD HH24:MI'), severity, coalesce(fleet_id,'-'), "
-              "left(coalesce(message,''),80) from launch_control.alerts order by alert_id desc limit 10")
+    rows = db("select to_char(at,'MM-DD HH24:MI'), severity, coalesce(fleet_id,'-'), "
+              "left(coalesce(message,''),80) from launch_control.alerts order by id desc limit 10")
     if not rows:
         return send(chat_id, "Sin alertas recientes.")
     ic = {"info": "ℹ️", "warn": "⚠️", "error": "⛔", "critical": "🔥"}
@@ -213,13 +213,13 @@ def handle_callback(cb):
 # ---------------- notificador ----------------
 def notifier():
     # alertas nuevas
-    rows = db("select alert_id, severity, coalesce(fleet_id,'-'), left(coalesce(message,''),120) "
-              "from launch_control.alerts where notified_at is null order by alert_id limit 20")
+    rows = db("select id, severity, coalesce(fleet_id,'-'), left(coalesce(message,''),120) "
+              "from launch_control.alerts where not delivered order by id limit 20")
     ic = {"info": "ℹ️", "warn": "⚠️", "error": "⛔", "critical": "🔥"}
     for r in (rows or []):
         for cid in ALLOWED:
             send(cid, "%s <b>%s</b> [%s] %s" % (ic.get(r[1], "•"), r[2], r[1], r[3]))
-        dbx("update launch_control.alerts set notified_at=now() where alert_id=%s" % r[0])
+        dbx("update launch_control.alerts set delivered=true where id=%s" % r[0])
     # aprobaciones pendientes no anunciadas
     pend = db("select approval_id, kind, summary, coalesce(detail,'') from launch_control.approvals "
               "where status='pending' and announced_at is null order by approval_id limit 10")

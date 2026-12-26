@@ -6,24 +6,42 @@
 set -uo pipefail
 FLEET="${1:?uso: lc-supervisor <fleet_id>}"
 export HOME=/home/atalaya
-LCDIR=/etc/launch-control
+LCDIR="${LC_SUPERVISOR_LCDIR:-/etc/launch-control}"
 CONF="$LCDIR/fleets/$FLEET.conf"
 [ -f "$CONF" ] || { echo "falta conf: $CONF" >&2; exit 1; }
 PROJECT="$FLEET"; NMAX=4; MATCH=""; LAUNCH=""; PRELOOP=""; MAX_AGENT_MIN=0
-LOG="/var/log/lc/$FLEET.log"
+LOG="${LC_SUPERVISOR_LOG:-/var/log/lc/$FLEET.log}"
 # shellcheck disable=SC1090
 . "$CONF"
+case "$NMAX" in (*[!0-9]*|'') NMAX=4;; esac
+case "$MAX_AGENT_MIN" in (*[!0-9]*|'') MAX_AGENT_MIN=0;; esac
 mkdir -p "$(dirname "$LOG")" 2>/dev/null || LOG="/tmp/lc-$FLEET.log"
 STORE_URL=""; [ -f "$LCDIR/store.env" ] && STORE_URL="$(grep -E '^STORE_URL=' "$LCDIR/store.env" | head -1 | cut -d= -f2- | tr -d '"')"
 PSQL="$(command -v psql || echo /usr/bin/psql)"
-sq(){ [ -n "$STORE_URL" ] || return 1; timeout 10 "$PSQL" "$STORE_URL" -tAc "$1" 2>/dev/null; }
+sq(){ [ -n "$STORE_URL" ] || return 1; timeout 10 env PGCONNECT_TIMEOUT=5 "$PSQL" -w "$STORE_URL" -tAc "$1" </dev/null 2>/dev/null; }
+sqlq(){ printf '%s' "$1" | sed "s/'/''/g"; }
+ingest_alerts(){
+  local file="$1" line sev fl kind msg
+  while IFS= read -r line; do
+    case "$line" in LC_ALERT\|*)
+      IFS='|' read -r _ sev fl kind msg <<<"$line"
+      [ -n "$sev" ] && [ -n "$kind" ] || continue
+      sq "insert into launch_control.alerts(severity,fleet_id,kind,message) values('$(sqlq "$sev")','$(sqlq "$fl")','$(sqlq "$kind")','$(sqlq "$msg")')" >/dev/null
+      ;;
+    esac
+  done <"$file"
+}
 hb(){ sq "insert into launch_control.heartbeats(fleet_id,worker_id,status,pid,last_seen) values('$FLEET','supervisor','$1',$$,now()) on conflict (fleet_id,worker_id) do update set status=excluded.status,pid=excluded.pid,last_seen=now()" >/dev/null 2>&1; }
 # cuenta/mata SOLO los codex de ESTE fleet (match por workdir en /proc/*/cmdline) -> bulkhead entre proyectos
-flist(){ local p; [ -n "$MATCH" ] || return 0; for p in $(pgrep -x codex 2>/dev/null); do tr '\0' ' ' </proc/$p/cmdline 2>/dev/null | grep -qF "$MATCH" && echo "$p"; done; }
+flist(){ local p; [ -n "$MATCH" ] || return 0; for p in $(pgrep -x codex 2>/dev/null); do tr '\0' ' ' <"${LC_PROC_ROOT:-/proc}/$p/cmdline" 2>/dev/null | grep -qF "$MATCH" && echo "$p"; done; }
 cnt(){ flist | grep -c . ; }
 reap(){ local keep=$1; flist | tail -n +$((keep+1)) | xargs -r kill 2>/dev/null; }
 while true; do
-  if [ -f "$LCDIR/STOP" ]; then reap 0; hb stopped_flag; echo "$(date -u +%FT%TZ) STOP -> reap" >> "$LOG"; sleep 10; continve; fi
+  if [ -f "$LCDIR/STOP" ]; then
+    reap 0; hb stopped_flag; echo "$(date -u +%FT%TZ) STOP -> reap" >> "$LOG"; sleep 10
+    [ "${LC_SUPERVISOR_ONCE:-0}" = 1 ] && break
+    continue
+  fi
   [ -n "$PRELOOP" ] && [ -x "$PRELOOP" ] && "$PRELOOP" >/dev/null 2>&1
   # watchdog TTL: matar agentes de ESTE fleet que excedan MAX_AGENT_MIN sin terminar
   if [ "${MAX_AGENT_MIN:-0}" -gt 0 ]; then
@@ -44,8 +62,21 @@ while true; do
     case "$kl" in t|true|yes|1|on) eff=0;; esac; case "$en" in f|false|no|0|off) eff=0;; esac; src=store
   fi
   if [ "$run" -gt "$eff" ]; then reap "$eff"; run="$(cnt)"; fi
-  while [ "$run" -lt "$eff" ]; do "$LAUNCH" "$FLEET" || break; sleep 3; run="$(cnt)"; done
+  while [ "$run" -lt "$eff" ]; do
+    [ -n "$LAUNCH" ] || { echo "$(date -u +%FT%TZ) sin LAUNCH configurado; no se inicia agente" >> "$LOG"; break; }
+    launch_out="$(mktemp "${TMPDIR:-/tmp}/lc-launch-${FLEET}.XXXXXX")"
+    if "$LAUNCH" "$FLEET" >"$launch_out" 2>&1; then
+      cat "$launch_out" >>"$LOG"
+    else
+      cat "$launch_out" >>"$LOG"
+      ingest_alerts "$launch_out"
+      rm -f "$launch_out"
+      break
+    fi
+    rm -f "$launch_out"; sleep 3; run="$(cnt)"
+  done
   hb "eff=$eff run=$(cnt) src=$src"
   echo "$(date -u +%FT%TZ) eff=$eff run=$(cnt) src=$src" >> "$LOG"
   sleep 60
+  [ "${LC_SUPERVISOR_ONCE:-0}" = 1 ] && break
 done

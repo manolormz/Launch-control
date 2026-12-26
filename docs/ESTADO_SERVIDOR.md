@@ -10,4 +10,4 @@ Defectos conocidos que esta copia conserva a propósito (se corrigen en PR apart
 - `bin/lc-supervisor` y `bin/lc-notify`: `continve` en lugar de `continue`.
 - `bot/lc_bot.py` y `bin/lc`: consultas con columnas que no existen en producción (`flags.updated_at`,
   `alerts.alert_id`, `alerts.created_at`, `alerts.notified_at`).
-- `launchers/*.sh`: Codex con `--dangerously-bypass-approvals-and-sandbox` y token de GitHub global.
+- Los lanzadores Codex deben usar sandbox explícito, `--ignore-user-config` y no heredar credenciales globales de GitHub. Las flotas con `REPO` requieren `GH_TOKEN_FILE` en modo 600.
