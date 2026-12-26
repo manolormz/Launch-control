@@ -159,9 +159,9 @@ def main(argv):
     try: duration = runtime_seconds(argv[7])
     except ValueError: return 2
     credential_mode = os.environ.get('LC_MISSION_CREDENTIAL_MODE', 'legacy')
-    if credential_mode not in ('legacy', 'require-isolation'): return 2
+    if credential_mode not in ('legacy', 'require-isolation', 'drop-after-start'): return 2
     if len(argv) == 9:
-        if argv[8] not in ('legacy', 'require-isolation'): return 2
+        if argv[8] not in ('legacy', 'require-isolation', 'drop-after-start'): return 2
         credential_mode = argv[8]
     ident = f'm{mid}-a{attempt}'
     src = (SOURCE / '.worktrees' / ident) if argv[5] == 'worktree' else (SOURCE / ident)

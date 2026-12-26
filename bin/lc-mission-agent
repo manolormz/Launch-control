@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """Fail-closed unprivileged entrypoint for one transient mission unit."""
-import argparse, os, pwd, re, shutil, socket, stat, sys
+import argparse, os, pwd, re, shutil, socket, stat, sys, subprocess, selectors, signal, time, io
 
 def fail(message):
     return 'LC_ISOLATION_FAIL ' + message
@@ -102,9 +102,135 @@ def prepare_auth(credentials, codex_home):
     finally: os.close(sfd)
     os.chmod(target, 0o600)
 
+def drop_auth(state):
+    """Overwrite and unlink all regular auth.json files below mission state."""
+    found = []
+    for root, dirs, files in os.walk(state, followlinks=False):
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+        if 'auth.json' in files:
+            found.append(os.path.join(root, 'auth.json'))
+    for path in found:
+        fd = os.open(path, os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode): raise OSError('auth.json no regular')
+            size = os.fstat(fd).st_size
+            zeros = b'\0' * min(65536, max(1, size))
+            remaining = size
+            while remaining:
+                chunk = zeros[:min(len(zeros), remaining)]
+                n = os.write(fd, chunk)
+                if n <= 0: raise OSError('short write')
+                remaining -= n
+            os.fsync(fd)
+        finally: os.close(fd)
+        os.unlink(path)
+        dfd = os.open(os.path.dirname(path), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        try: os.fsync(dfd)
+        finally: os.close(dfd)
+    # Verify a fresh traversal, including files created during the drop.
+    for root, dirs, files in os.walk(state, followlinks=False):
+        if 'auth.json' in files: raise OSError('auth.json remains')
+
+def supervise(args, state, work):
+    started = time.monotonic()
+    timeout = float(os.environ.get('LC_CREDENTIAL_DROP_TIMEOUT_FOR_TEST', '20'))
+    prompt = open(os.path.join(work, '.lc-prompt'), 'rb')
+    child = subprocess.Popen(args, stdin=prompt, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             env=os.environ.copy(), bufsize=0)
+    prompt.close()
+    selector = selectors.DefaultSelector()
+    for stream, output in ((child.stdout, sys.stdout), (child.stderr, sys.stderr)):
+        os.set_blocking(stream.fileno(), False); selector.register(stream, selectors.EVENT_READ, output)
+    original_handlers = {}
+    termination = {'signal': None, 'deadline': None}
+    def forward(signum, frame):
+        if termination['signal'] is None:
+            termination['signal'] = signum
+            try: child.send_signal(signum)
+            except ProcessLookupError: pass
+            termination['deadline'] = time.monotonic() + 10
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        original_handlers[sig] = signal.signal(sig, forward)
+    pending = {child.stdout, child.stderr}
+    linebufs = {child.stdout: bytearray(), child.stderr: bytearray()}
+    dropped = False
+    marker_seen = False
+    next_watch = time.monotonic() + 2
+    try:
+        while pending or child.poll() is None:
+            now = time.monotonic()
+            if not dropped and (now - started >= timeout or marker_seen):
+                try:
+                    drop_auth(state); dropped = True
+                    print(f'LC_CREDENTIAL_DROPPED t={int((time.monotonic()-started)*1000)}', flush=True)
+                except Exception:
+                    forward(signal.SIGTERM, None)
+                    try: child.wait(timeout=10)
+                    except subprocess.TimeoutExpired: child.kill(); child.wait()
+                    print(fail('credential-drop-failed'), file=sys.stderr, flush=True)
+                    return 78
+            if dropped and now >= next_watch:
+                next_watch = now + 2
+                before = []
+                for root, dirs, files in os.walk(state, followlinks=False):
+                    if 'auth.json' in files: before.append(os.path.join(root, 'auth.json'))
+                if before:
+                    try:
+                        drop_auth(state)
+                        print('LC_CREDENTIAL_REDROPPED', flush=True)
+                    except Exception:
+                        forward(signal.SIGTERM, None)
+                        try: child.wait(timeout=10)
+                        except subprocess.TimeoutExpired: child.kill(); child.wait()
+                        print(fail('credential-drop-failed'), file=sys.stderr, flush=True)
+                        return 78
+            if termination['deadline'] and now >= termination['deadline'] and child.poll() is None:
+                child.kill(); termination['deadline'] = None
+            events = selector.select(0.05)
+            for key, _ in events:
+                stream, output = key.fileobj, key.data
+                data = os.read(stream.fileno(), 65536)
+                if not data:
+                    selector.unregister(stream); pending.discard(stream); continue
+                target = getattr(output, 'buffer', output)
+                target.write(data.decode('utf-8', 'replace') if isinstance(target, io.TextIOBase) else data); target.flush()
+                if not dropped:
+                    linebuf = linebufs[stream]
+                    linebuf.extend(data)
+                    if any(line.startswith(b'session id:') for line in linebuf.split(b'\n')):
+                        marker_seen = True
+                        linebufs[stream] = bytearray()
+                    elif len(linebuf) > 65536: del linebuf[:-128]
+            if child.poll() is not None:
+                # Drain EOF on both streams before returning.
+                for stream in tuple(pending):
+                    try:
+                        data = os.read(stream.fileno(), 65536)
+                        if data:
+                            output = sys.stdout if stream is child.stdout else sys.stderr
+                            target = getattr(output, 'buffer', output)
+                            target.write(data.decode('utf-8', 'replace') if isinstance(target, io.TextIOBase) else data); target.flush()
+                            if stream in linebufs:
+                                linebufs[stream].extend(data)
+                                if any(line.startswith(b'session id:') for line in linebufs[stream].split(b'\n')):
+                                    marker_seen = True
+                        else:
+                            selector.unregister(stream); pending.discard(stream)
+                    except BlockingIOError: pass
+        if not dropped:
+            try:
+                drop_auth(state)
+                print(f'LC_CREDENTIAL_DROPPED t={int((time.monotonic()-started)*1000)}', flush=True)
+            except Exception:
+                print(fail('credential-drop-failed'), file=sys.stderr, flush=True); return 78
+        return 128 + termination['signal'] if termination['signal'] else child.wait()
+    finally:
+        for sig, handler in original_handlers.items(): signal.signal(sig, handler)
+        selector.close()
+
 def run(stage, work, state, codex, sandbox, network, credentials=None, checks=True,
         credential_mode='legacy'):
-    if credential_mode not in ('legacy', 'require-isolation'):
+    if credential_mode not in ('legacy', 'require-isolation', 'drop-after-start'):
         return 2
     # This build has no process boundary that keeps auth.json away from tools.
     # An operator can opt into a fail-closed gate while retaining legacy as the
@@ -130,6 +256,8 @@ def run(stage, work, state, codex, sandbox, network, credentials=None, checks=Tr
                 '-c', 'sandbox_workspace_write.network_access=' + ('true' if network == 'network' else 'false'),
                 '-c', 'approval_policy="never"', '-m', os.environ.get('LC_MISSION_MODEL', 'gpt-6-luna'),
                 '-c', 'model_reasoning_effort="medium"', '-C', work, '-o', 'out.txt', '-']
+        if credential_mode == 'drop-after-start':
+            return supervise(args, state, work)
         os.execvpe(codex, args, os.environ.copy())
     except Exception as exc:
         print(fail('agent-start:' + type(exc).__name__), file=sys.stderr, flush=True)

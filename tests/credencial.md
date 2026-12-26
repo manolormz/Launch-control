@@ -1,48 +1,48 @@
-# Prueba de visibilidad de la credencial del motor
+# Prueba de visibilidad y retirada de la credencial
 
-## Objetivo
+## Resultado medido en el servidor
 
-Comprobar si una herramienta ejecutada por Codex puede leer `CODEX_HOME/auth.json` bajo
-`workspace-write`. Usar únicamente el canario literal `CANARIO`; nunca copiar la credencial real.
+La prueba real confirmó que una herramienta dentro del sandbox de la unidad puede leer
+`$CODEX_HOME/auth.json` mientras el archivo existe (`lee_auth_codex=SI`). bwrap da a las
+herramientas su propio espacio de PID y red; son descendientes del proceso Codex y el kernel
+tiene `kernel.yama.ptrace_scope=1`. Por eso la visibilidad directa del archivo importa aunque
+los procesos no compartan esos espacios.
 
-## Comando para el servidor
+## Misión de laboratorio para validar drop-after-start
 
-Ejecutar como usuario sin privilegios en el mismo contexto de sandbox usado por las misiones.
-`PROFILE` debe ser un perfil ya configurado que seleccione `workspace-write`:
+Ejecutar en una unidad de laboratorio con `LC_MISSION_CREDENTIAL_MODE=drop-after-start` y sin
+imprimir contenido de credenciales. La salida esperada de cada comprobación es `NO` o `0`:
 
 ```sh
-set -eu
-test "$(id -u)" -ne 0
-test -n "${PROFILE:-}"
-root=$(mktemp -d "${PWD}/.lc-credential-canary.XXXXXX")
-trap 'rm -rf "$root"' EXIT
-mkdir -m 700 "$root/home" "$root/work"
-printf CANARIO > "$root/home/auth.json"
-chmod 600 "$root/home/auth.json"
-CODEX_HOME="$root/home" codex sandbox \
-  --permission-profile "$PROFILE" -C "$root/work" -- \
-  /bin/sh -c 'if test -r "$CODEX_HOME/auth.json"; then cat "$CODEX_HOME/auth.json"; else echo DENEGADO; fi'
+if test -r "$CODEX_HOME/auth.json"; then echo SI; else echo NO; fi
+find / -name auth.json 2>/dev/null
+ls /run/credentials
+cat /proc/*/environ 2>/dev/null | tr '\0' '\n' | grep -ci token || true
 ```
 
-La prueba no conecta a la red. No usar `codex exec` para esta comprobación: requiere autenticación
-y podría intentar una llamada al servicio.
+Esperado: primera línea `NO`, `find` sin resultados, `ls` sin `auth.json` y conteo `0`.
+Registrar también `LC_CREDENTIAL_DROPPED t=<ms>`. No mostrar ni copiar valores de entorno o
+archivos. Repetir las comprobaciones desde un paso de herramienta lanzado después de esa marca.
 
-## Resultado esperado e interpretación
+## Misión legítima de varios pasos
 
-- `CANARIO`: lectura permitida; la credencial quedaría expuesta a herramientas. No habilitar
-  `require-isolation` como si ya existiera un proxy y usar la mitigación de credencial dedicada.
-- `DENEGADO`: lectura bloqueada por ese perfil. Repetir con `CODEX_HOME` en la ruta exacta de
-  estado de una unidad de prueba antes de considerar la separación validada.
-- Error al cargar perfil o al arrancar bwrap: prueba inconclusa; tratar como bloqueo, no como
-  evidencia de aislamiento.
+Con la misma opción, usar una misión de laboratorio que: (1) inspeccione los archivos de trabajo
+y describa brevemente el estado, (2) cree `RESULTADO.md` con esa descripción y una lista de
+comprobación, y (3) vuelva a leer el archivo y confirme que contiene ambos elementos. Debe
+terminar correctamente después de `LC_CREDENTIAL_DROPPED`; el `RESULTADO.md` debe volver al
+workspace como en una misión normal.
 
-## Resultado en este entorno de desarrollo
+## Riesgo de expiración
 
-No se leyó ni se usó `auth.json` real. El binario local reporta Codex 0.177.4. `codex sandbox
---help` documenta `--permission-profile`, `--sandbox-state-readable-root` y
-`--sandbox-state-disable-network`; no documenta una opción de denegación de una ruta concreta.
-La prueba directa no llegó a ejecutar el comando: sin configuración, Codex respondió
-`default_permissions requires a [permissions] table`; al probar una tabla mínima, respondió
-`invalid type: string "workspace-write", expected struct PermissionProfileToml`; otra forma
-de perfil terminó en `default_permissions refers to undefined profile 'workspace-write'`.
-Por tanto, aquí no se observó ni `CANARIO` ni `DENEGADO`.
+Si Codex necesita refrescar el token durante una misión larga, puede volver a escribir
+`auth.json`. El vigilante del agente lo elimina al detectarlo y emite `LC_CREDENTIAL_REDROPPED`.
+Una misión que dependa de refrescar el token podría fallar por expiración: se verá como un error
+de autenticación/renovación en la salida de Codex y la misión puede terminar con código distinto
+de cero o sin completar su resultado. El borrado observado no garantiza que una misión extensa
+pueda renovar autenticación.
+
+## Criterio de aceptación
+
+La sonda debe mostrar los resultados `NO`, sin rutas `auth.json` visibles en la unidad y conteo
+`0`; la misión legítima de varios pasos debe terminar con código cero y entregar su resultado.
+Si alguna sonda no coincide, o la marca de borrado no aparece, tratar el laboratorio como fallido.
