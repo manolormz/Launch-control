@@ -28,6 +28,7 @@ class EscenariosAutonomia(unittest.TestCase):
         self.write_psql_wrapper()
         self.env = os.environ.copy()
         self.env.update({"PGLITE_DIR": str(self.db), "PSQL_BIN": str(self.psql), "CODEX_BIN": str(self.codex),
+                         "MISSION_EXECUTOR": str(ROOT / "tools/test-mission-exec"),
                          "LC_DIR": str(self.etc), "STORE_ENV": str(self.store), "MISSIONS_DIR": str(self.missions),
                          "WORKER": "scenario-worker", "MAX_PARALLEL": "1", "TIME_SCALE": "0.01",
                          "LEASE_SECONDS": "1", "PROMPT_FILE": str(self.root / "prompt.txt"),

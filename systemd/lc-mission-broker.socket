@@ -1,0 +1,13 @@
+[Unit]
+Description=Socket for isolated Launch Control mission runner
+
+[Socket]
+ListenStream=/run/lc-mission-broker.sock
+SocketUser=root
+SocketGroup=atalaya
+SocketMode=0660
+Accept=yes
+MaxConnections=32
+
+[Install]
+WantedBy=sockets.target

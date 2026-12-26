@@ -1,0 +1,137 @@
+#!/usr/bin/python3
+"""Fail-closed unprivileged entrypoint for one transient mission unit."""
+import argparse, os, pwd, re, shutil, socket, stat, sys
+
+def fail(message):
+    return 'LC_ISOLATION_FAIL ' + message
+
+def check_uid(uid=None, forbidden=None):
+    uid = os.getuid() if uid is None else uid
+    forbidden = set(forbidden or [0] + [p.pw_uid for n in ('atalaya', 'lc-mission')
+                                           for p in ([pwd.getpwnam(n)] if _has_user(n) else [])])
+    return None if uid not in forbidden else 'uid'
+
+def _has_user(name):
+    try: pwd.getpwnam(name); return True
+    except KeyError: return False
+
+def check_groups(status_text=None):
+    if status_text is None:
+        try: status_text = open('/proc/self/status', encoding='ascii').read()
+        except OSError: return 'groups-unreadable'
+    match = re.search(r'^Groups:\s*(.*?)\s*$', status_text, re.M)
+    if not match: return 'supplementary-groups'
+    # El gid primario del propio usuario dinámico puede aparecer en la lista; cualquier otro grupo bloquea.
+    extra = {g for g in match.group(1).split() if g != str(os.getgid())}
+    return None if not extra else 'supplementary-groups:' + ','.join(sorted(extra))
+
+def check_nnp(status_text=None):
+    if status_text is None:
+        try: status_text = open('/proc/self/status', encoding='ascii').read()
+        except OSError: return 'no-new-privileges-unreadable'
+    return None if re.search(r'^NoNewPrivs:\s*1\s*$', status_text, re.M) else 'no-new-privileges'
+
+def check_hidden(paths):
+    for path in paths:
+        try:
+            mode = os.stat(path).st_mode
+            if stat.S_ISDIR(mode):
+                with os.scandir(path) as entries: next(entries, None)
+                return 'path-accessible:' + path
+            if any(os.access(path, mode) for mode in (os.R_OK, os.W_OK, os.X_OK)):
+                return 'path-accessible:' + path
+        except (FileNotFoundError, PermissionError, NotADirectoryError, OSError): pass
+    return None
+
+def check_other_state(path, own=None):
+    """Falla si el CONTENIDO de la carpeta de otra misión es accesible.
+
+    Con DynamicUser, systemd deja visible el directorio padre dentro de la unidad (solo nombres);
+    lo que debe ser imposible es entrar a la carpeta de otra misión."""
+    try:
+        with os.scandir(path) as entries: names = [e.name for e in entries]
+    except (OSError, PermissionError): return None
+    for name in names:
+        if own is not None and name == own: continue
+        try:
+            with os.scandir(os.path.join(path, name)): pass
+        except (OSError, PermissionError): continue
+        return 'other-state-accessible:' + name
+    return None
+
+def check_offline(network, connector=None):
+    if network != 'offline': return None
+    connector = connector or socket.create_connection
+    try:
+        conn = connector(('1.1.1.1', 443), timeout=3)
+        conn.close()
+    except OSError: return None
+    return 'offline-network-connected'
+
+def check_environment(env=None):
+    env = os.environ if env is None else env
+    forbidden = re.compile(r'(TOKEN|PASSWORD|STORE_URL|PGPASSWORD|KEY)', re.I)
+    return 'sensitive-environment' if any(forbidden.search(k) for k in env) else None
+
+def isolation_failure(paths=None, other_state='/var/lib/private/lc-mission-run', network='offline',
+                      env=None, uid=None, status_text=None, connector=None, own=None):
+    checks = [check_uid(uid), check_groups(status_text), check_nnp(status_text),
+              check_hidden(paths or ('/etc/launch-control', '/home/atalaya', '/opt/postulador-mx', '/opt/launch-control', '/mnt', '/var/run/docker.sock')),
+              check_other_state(other_state, own), check_offline(network, connector), check_environment(env)]
+    return next((reason for reason in checks if reason), None)
+
+def prepare_auth(credentials, codex_home):
+    source = os.path.join(credentials, 'auth.json')
+    target_dir = os.path.join(codex_home)
+    os.makedirs(target_dir, mode=0o700, exist_ok=True)
+    os.chmod(target_dir, 0o700)
+    target = os.path.join(target_dir, 'auth.json')
+    sfd = os.open(source, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0))
+    try:
+        if not stat.S_ISREG(os.fstat(sfd).st_mode): raise ValueError('auth credential inválida')
+        dfd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+        try:
+            while True:
+                chunk = os.read(sfd, 65536)
+                if not chunk: break
+                view = memoryview(chunk)
+                while view:
+                    count = os.write(dfd, view)
+                    view = view[count:]
+        finally: os.close(dfd)
+    finally: os.close(sfd)
+    os.chmod(target, 0o600)
+
+def run(stage, work, state, codex, sandbox, network, credentials=None, checks=True):
+    if checks:
+        failure = isolation_failure(network=network, env=os.environ, own=os.path.basename(os.path.normpath(state)))
+        if failure:
+            print(fail(failure), file=sys.stderr, flush=True); return 78
+    try:
+        if credentials: prepare_auth(credentials, os.path.join(state, 'codex-home'))
+        os.makedirs(work, mode=0o700, exist_ok=True)
+        for name in os.listdir(stage):
+            src, dst = os.path.join(stage, name), os.path.join(work, name)
+            if os.path.islink(src): os.symlink(os.readlink(src), dst)
+            elif os.path.isdir(src): shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
+            elif os.path.isfile(src): shutil.copy2(src, dst)
+            else: raise ValueError('tipo de archivo de staging bloqueado')
+        with open(os.path.join(work, '.lc-prompt'), 'rb') as prompt: os.dup2(prompt.fileno(), 0)
+        args = [codex, 'exec', '--skip-git-repo-check', '--ignore-user-config', '-s', sandbox,
+                '-c', 'sandbox_workspace_write.network_access=' + ('true' if network == 'network' else 'false'),
+                '-c', 'approval_policy="never"', '-m', os.environ.get('LC_MISSION_MODEL', 'gpt-6-luna'),
+                '-c', 'model_reasoning_effort="medium"', '-C', work, '-o', 'out.txt', '-']
+        os.execvpe(codex, args, os.environ.copy())
+    except Exception as exc:
+        print(fail('agent-start:' + type(exc).__name__), file=sys.stderr, flush=True)
+        return 78
+
+def main(argv=None):
+    p = argparse.ArgumentParser()
+    for name in ('stage','work','state','codex','sandbox','network'): p.add_argument('--'+name, required=True)
+    p.add_argument('--credentials', default=os.environ.get('CREDENTIALS_DIRECTORY'))
+    a = p.parse_args(argv)
+    if a.network not in ('offline','network'): return 2
+    return run(a.stage,a.work,a.state,a.codex,a.sandbox,a.network,a.credentials)
+
+if __name__ == '__main__': sys.exit(main())

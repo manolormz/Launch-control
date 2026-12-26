@@ -1,0 +1,18 @@
+#!/usr/bin/python3
+"""Unprivileged client for the root-owned, socket-activated mission broker."""
+import json, socket, sys
+
+def main(argv):
+    if len(argv) < 2 or argv[1] not in ('run', 'stop'): return 2
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(3700)
+    sock.connect('/run/lc-mission-broker.sock')
+    with sock:
+        sock.sendall((json.dumps({'args': argv[1:]}, separators=(',', ':')) + '\n').encode())
+        stream = sock.makefile('r', encoding='ascii')
+        line = stream.readline()
+        if not line: return 1
+        try: return max(0, min(255, int(line.strip())))
+        except ValueError: return 1
+
+if __name__ == '__main__': sys.exit(main(sys.argv))

@@ -29,6 +29,7 @@ class DispatcherTests(unittest.TestCase):
         self.env.update({"LC_DIR": str(self.root / "etc"),
                          "MISSIONS_DIR": str(self.root / "missions"),
                          "STORE_ENV": str(self.store), "PSQL_BIN": "psql", "CODEX_BIN": "codex",
+                         "MISSION_EXECUTOR": str(ROOT / "tools/test-mission-exec"),
                          "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
                          "STATE_FILE": str(self.state),
                          "DONE_FILE": str(self.done), "CHILD_PID": str(self.pidfile),
@@ -100,7 +101,7 @@ elif mode == "sleep":
 
     def launch(self, mission=None, mode="ok", stop=False, cancel=False, state=None):
         mission = mission or {"mission_id": 41, "n": 2, "title": "test", "prompt": "Haz la tarea",
-                              "acceptance": "Debe pasar\\n\\nNota de reintento: cubrir borde", "max_minutes": 1,
+                              "acceptance": "Debe pasar\\n\\nNota de reintento: cubrir borde", "max_minutes": 5,
                               "project": "lab", "requested_by": "test", "sandbox": "workspace-write", "network": False}
         state = state or {"mission": mission, "state": {"attempts": [
             {"n": 1, "diagnosis": "faltó un caso", "log_tail": "error previo"}]}}
@@ -146,8 +147,9 @@ elif mode == "sleep":
         self.assertEqual(int(Path(self.env["TERM_COUNT_FILE"]).read_text()), 3)
 
     def test_timeout_kills_process_group(self):
+        self.env["TIME_SCALE"] = "0.001"
         self.launch(mode="sleep", mission={"mission_id": 41, "n": 3, "prompt": "sleep", "project": "lab", "title": "sleep",
-                    "requested_by": "test", "network": False, "max_minutes": 1, "sandbox": "workspace-write"})
+                    "requested_by": "test", "network": False, "max_minutes": 5, "sandbox": "workspace-write"})
         vals = self.result()
         self.assertEqual(vals[3], "timeout")
         self.assert_child_gone()
@@ -155,7 +157,7 @@ elif mode == "sleep":
     def test_cancel_kills_process_group(self):
         # Trigger cancellation after launch by flipping state once the fake starts.
         self.state.write_text(json.dumps({"mission": {"mission_id": 41, "n": 4, "prompt": "sleep", "project": "lab", "title": "sleep",
-            "requested_by": "test", "network": False, "max_minutes": 1, "sandbox": "workspace-write"}, "state": {}}))
+            "requested_by": "test", "network": False, "max_minutes": 5, "sandbox": "workspace-write"}, "state": {}}))
         workdir = self.root / "missions/m41-a4"
         workdir.mkdir(parents=True, exist_ok=True)
         (workdir / "fake-codex-settings.json").write_text(json.dumps({
@@ -203,10 +205,10 @@ elif mode == "sleep":
             self.assertIn("sandbox", self.result()[7])
 
     def test_missing_codex_is_blocked(self):
-        self.env["CODEX_BIN"] = str(self.root / "not-installed")
+        self.env["MISSION_EXECUTOR"] = str(self.root / "not-installed")
         self.launch()
         self.assertEqual(self.result()[3], "blocked")
-        self.assertIn("Codex", self.result()[7])
+        self.assertIn("ejecutor", self.result()[7])
 
     def test_startup_guard_rejects_unsafe_environment(self):
         self.env["LC_ALLOW_UNSAFE"] = ""

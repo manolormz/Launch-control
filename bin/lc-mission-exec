@@ -1,0 +1,230 @@
+#!/usr/bin/python3
+"""Root-owned bridge from lc-missions to isolated systemd units."""
+import json, os, pwd, re, shutil, socket, stat, subprocess, sys
+from pathlib import Path
+
+SOURCE = Path('/home/atalaya/missions')
+PRIVATE_ROOT = Path('/var/lib/private/lc-mission-run')
+AUTH = Path('/home/atalaya/.codex/auth.json')
+DEST_CODEX = '/usr/local/libexec/lc-mission-pkg/bin/codex'
+AGENT = '/usr/local/libexec/lc-mission-agent'
+MAX_FILE = 10 * 1024 * 1024
+MAX_TOTAL = 50 * 1024 * 1024
+
+def call(args):
+    return subprocess.run(args, check=False)
+
+def regular_open(path, flags):
+    fd = os.open(path, flags | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0) |
+                 getattr(os, 'O_NONBLOCK', 0))
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ValueError('tipo de archivo inválido')
+    return fd
+
+def copy_regular_nofollow(src, dst, limit):
+    sfd = regular_open(src, os.O_RDONLY)
+    try:
+        size = os.fstat(sfd).st_size
+        if size > limit: raise ValueError('archivo excede límite')
+        dfd = regular_open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+        try:
+            remaining = limit
+            while True:
+                data = os.read(sfd, min(1024 * 1024, remaining + 1))
+                if not data: break
+                remaining -= len(data)
+                if remaining < 0: raise ValueError('archivo excede límite')
+                view = memoryview(data)
+                while view:
+                    written = os.write(dfd, view)
+                    view = view[written:]
+        finally: os.close(dfd)
+    finally: os.close(sfd)
+
+def write_regular_nofollow(dst, data):
+    dfd = regular_open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+    try:
+        view = memoryview(data)
+        while view:
+            count = os.write(dfd, view)
+            view = view[count:]
+    finally: os.close(dfd)
+
+def safe_copy(src, dst):
+    """Copy an owned source tree. Only relative symlinks resolving inside it survive."""
+    src, dst = Path(src), Path(dst)
+    if src.is_symlink() or not src.is_dir(): raise ValueError('staging inválido')
+    root = src.resolve(strict=True)
+    for base, dirs, files in os.walk(src, followlinks=False):
+        rel = Path(base).relative_to(src)
+        out = dst / rel
+        out.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for name in list(dirs):
+            p = Path(base) / name
+            if p.is_symlink():
+                link = os.readlink(p)
+                resolved = (p.parent / link).resolve(strict=False)
+                if os.path.isabs(link) or (resolved != root and root not in resolved.parents):
+                    raise ValueError('symlink de entrada fuera del árbol')
+                (out / name).symlink_to(link, target_is_directory=True)
+                dirs.remove(name)
+        for name in files:
+            p = Path(base) / name
+            if p.is_symlink():
+                link = os.readlink(p)
+                resolved = (p.parent / link).resolve(strict=False)
+                if os.path.isabs(link) or (resolved != root and root not in resolved.parents):
+                    raise ValueError('symlink de entrada fuera del árbol')
+                (out / name).symlink_to(link)
+            else:
+                s = os.lstat(p)
+                if not stat.S_ISREG(s.st_mode): raise ValueError('archivo inválido')
+                copy_regular_nofollow(p, out / name, MAX_FILE)
+                os.chmod(out / name, s.st_mode & 0o777 & ~0o6000, follow_symlinks=False)
+
+def collect_results(src, dst, max_file=MAX_FILE, max_total=MAX_TOTAL):
+    """Copy back only regular files and real directories, without following links."""
+    src, dst = Path(src), Path(dst)
+    if src.is_symlink() or not src.is_dir() or dst.is_symlink() or not dst.is_dir():
+        raise ValueError('árbol de resultados inválido')
+    owner = os.stat(dst, follow_symlinks=False)
+    total = 0
+    for base, dirs, files in os.walk(src, followlinks=False):
+        rel = Path(base).relative_to(src)
+        clean_dirs = []
+        for name in dirs:
+            p = Path(base) / name
+            if p.is_symlink() or not stat.S_ISDIR(os.lstat(p).st_mode): continue
+            clean_dirs.append(name)
+        dirs[:] = clean_dirs
+        target = dst / rel
+        if target.is_symlink(): continue
+        target.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if target.is_symlink() or not target.is_dir(): continue
+        os.chown(target, owner.st_uid, owner.st_gid, follow_symlinks=False)
+        for name in files:
+            p = Path(base) / name
+            try:
+                st = os.lstat(p)
+                if not stat.S_ISREG(st.st_mode): continue
+                if st.st_size > max_file or total + st.st_size > max_total: continue
+                out = target / name
+                if out.is_symlink(): continue
+                # Do not replace directories or special files in dispatcher tree.
+                try:
+                    old = os.lstat(out)
+                    if not stat.S_ISREG(old.st_mode): continue
+                except FileNotFoundError: pass
+                copy_regular_nofollow(p, out, max_file)
+                os.chown(out, owner.st_uid, owner.st_gid, follow_symlinks=False)
+                total += st.st_size
+            except (OSError, ValueError):
+                continue
+    return total
+
+def validate_source(source, ident, owner_uid):
+    source, ident = Path(source), Path(ident)
+    for p in (source, ident):
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode) or st.st_uid != owner_uid: raise ValueError('SOURCE/ident inválido')
+    if not stat.S_ISDIR(os.lstat(source).st_mode) or not stat.S_ISDIR(os.lstat(ident).st_mode):
+        raise ValueError('SOURCE/ident inválido')
+
+def runtime_seconds(minutes):
+    value = int(minutes)
+    if not 5 <= value <= 180: raise ValueError('max_minutes fuera de rango')
+    return value * 60 + 60
+
+def api_allow_args():
+    ips = set()
+    for host in ('api.openai.com', 'auth.openai.com', 'chatgpt.com'):
+        for info in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM): ips.add(info[4][0])
+    try:
+        for line in Path('/etc/resolv.conf').read_text().splitlines():
+            fields = line.split()
+            if len(fields) >= 2 and fields[0] == 'nameserver': ips.add(fields[1])
+    except OSError: pass
+    return ['--property=IPAddressAllow=' + ' '.join(sorted(ips))]
+
+def main(argv):
+    if len(argv) not in (4, 8) or argv[1] not in ('run', 'stop'): return 2
+    if not re.fullmatch(r'[1-9][0-9]{0,17}', argv[2]) or not re.fullmatch(r'[1-9][0-9]{0,5}', argv[3]): return 2
+    mid, attempt = argv[2], argv[3]
+    unit = f'lc-mission-run-m{mid}-a{attempt}'
+    if argv[1] == 'stop': return call(['/usr/bin/systemctl', 'stop', unit + '.service']).returncode
+    if argv[4] not in ('offline', 'network') or argv[5] not in ('artifact', 'worktree') or argv[6] not in ('read-only', 'workspace-write'):
+        return 2
+    if not re.fullmatch(r'[0-9]{1,3}', argv[7]): return 2
+    try: duration = runtime_seconds(argv[7])
+    except ValueError: return 2
+    ident = f'm{mid}-a{attempt}'
+    src = (SOURCE / '.worktrees' / ident) if argv[5] == 'worktree' else (SOURCE / ident)
+    owner_uid = pwd.getpwnam('atalaya').pw_uid
+    validate_source(SOURCE, src, owner_uid)
+    state = PRIVATE_ROOT / ident
+    if state.exists() and state.is_dir() and not state.is_symlink(): shutil.rmtree(state)
+    state.mkdir(mode=0o700, parents=True)
+    staged = state / 'input'
+    staged.mkdir(mode=0o700)
+    safe_copy(src, staged)
+    netprops = (['--property=IPAddressDeny=any'] + api_allow_args()) if argv[4] == 'offline' else ['--property=IPAddressDeny=any', '--property=IPAddressAllow=any']
+    # Prompt and input become owned by the unit's dynamic UID through StateDirectory.
+    unitargs = ['/usr/bin/systemd-run', '--system', '--wait', '--pipe', '--collect', '--quiet', '--unit=' + unit,
+      '--property=DynamicUser=yes', '--property=StateDirectory=lc-mission-run/' + ident,
+      '--property=StateDirectoryMode=0700', '--property=WorkingDirectory=/var/lib/lc-mission-run/' + ident,
+      '--property=NoNewPrivileges=yes', '--property=ProtectSystem=strict', '--property=ProtectHome=yes',
+      '--property=PrivateTmp=yes', '--property=PrivateDevices=yes', '--property=SupplementaryGroups=',
+      '--property=InaccessiblePaths=/etc/launch-control /home/atalaya /opt /mnt -/srv /var/run/docker.sock -/run/containerd -/run/docker -/run/dbus/system_bus_socket /run/lc-mission-broker.sock',
+      '--property=ProtectProc=invisible',
+      '--property=LoadCredential=auth.json:' + str(AUTH),
+      '--property=MemoryMax=2G', '--property=CPUQuota=200%', '--property=TasksMax=128',
+      '--property=RuntimeMaxSec=' + str(duration), '--property=KillMode=control-group',
+      '--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK', '--property=RestrictNamespaces=user mnt pid net ipc uts',
+      '--property=ProtectKernelTunables=yes', '--property=ProtectKernelModules=yes', '--property=ProtectControlGroups=yes',
+      '--property=RestrictSUIDSGID=yes', '--property=LockPersonality=yes', '--property=CapabilityBoundingSet=',
+      '--property=UMask=0077'] + netprops + ['--setenv=HOME=/var/lib/lc-mission-run/' + ident,
+      '--setenv=CODEX_HOME=/var/lib/lc-mission-run/' + ident + '/codex-home',
+      AGENT, '--stage', '/var/lib/lc-mission-run/' + ident + '/input', '--work', '/var/lib/lc-mission-run/' + ident + '/work',
+      '--state', '/var/lib/lc-mission-run/' + ident, '--codex', DEST_CODEX, '--sandbox', argv[6], '--network', argv[4]]
+    result = subprocess.run(unitargs, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+    work = state / 'work'
+    if work.is_dir() and not work.is_symlink():
+        try: write_regular_nofollow(work / 'codex.log', (result.stdout or b'')[:MAX_FILE])
+        except (OSError, ValueError): pass
+        collect_results(work, src)
+    else:
+        # La unidad no llegó a crear su carpeta (p. ej. bloqueo previo): devolver al menos la bitácora.
+        try:
+            out = src / 'codex.log'
+            write_regular_nofollow(out, (result.stdout or b'')[:MAX_FILE])
+            st = os.stat(src, follow_symlinks=False); os.chown(out, st.st_uid, st.st_gid, follow_symlinks=False)
+        except (OSError, ValueError): pass
+    shutil.rmtree(state, ignore_errors=True)
+    return result.returncode
+
+def serve_one(input_stream=None, output_stream=None, runner=None):
+    input_stream, output_stream = input_stream or sys.stdin, output_stream or sys.stdout
+    runner = runner or main
+    try:
+        request = json.loads(input_stream.readline())
+        args = request.get('args')
+        if not isinstance(args, list) or not all(isinstance(x, str) for x in args): raise ValueError('solicitud inválida')
+        code = runner([sys.argv[0]] + args)
+    except Exception as exc:
+        print('lc-mission-exec: ' + str(exc), file=sys.stderr)
+        code = 1
+    output_stream.write(str(code) + '\n'); output_stream.flush()
+
+def cli(argv=None, input_stream=None, output_stream=None, runner=None):
+    argv = sys.argv if argv is None else argv
+    if argv[1:] == ['--socket']:
+        serve_one(input_stream, output_stream, runner)
+        return 0
+    return (runner or main)(argv)
+
+if __name__ == '__main__':
+    try:
+        sys.exit(cli())
+    except Exception as exc:
+        print('lc-mission-exec: ' + str(exc), file=sys.stderr); sys.exit(1)

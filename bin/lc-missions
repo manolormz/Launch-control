@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -16,6 +17,7 @@ from pathlib import Path
 LC_DIR = Path(os.environ.get("LC_DIR", "/etc/launch-control"))
 MISSIONS_DIR = Path(os.environ.get("MISSIONS_DIR", "/home/atalaya/missions"))
 CODEX_BIN = os.environ.get("CODEX_BIN", "/home/atalaya/.local/bin/codex")
+MISSION_EXECUTOR = os.environ.get("MISSION_EXECUTOR", "/opt/launch-control/bin/lc-mission-client")
 PSQL_BIN = os.environ.get("PSQL_BIN", "/usr/bin/psql")
 STORE_ENV = Path(os.environ.get("STORE_ENV", str(LC_DIR / "store.env")))
 WORKER = os.environ.get("WORKER", f"lc-missions-{os.getpid()}")
@@ -91,18 +93,64 @@ def minimal_child_env():
         "LANG": lang,
         "LC_ALL": os.environ.get("LC_ALL", lang),
         "TERM": os.environ.get("TERM", "dumb"),
+        # Harmless executable path only; production executor never consumes it.
+        "CODEX_BIN": CODEX_BIN,
     }
 
 
 def tail(path, limit=TAIL_LIMIT):
     try:
-        with path.open("rb") as f:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) |
+                     getattr(os, "O_NONBLOCK", 0))
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return ""
+        with os.fdopen(fd, "rb") as f:
             f.seek(0, os.SEEK_END)
             size = f.tell()
             f.seek(max(0, size - limit))
             return redact(f.read().decode("utf-8", "replace"))[-limit:]
     except OSError:
         return ""
+
+
+def read_regular(path, limit):
+    """Read a bounded regular file without following its final path component."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) |
+                 getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("no es archivo regular")
+        chunks, remaining = [], limit
+        while remaining:
+            data = os.read(fd, min(1024 * 1024, remaining))
+            if not data:
+                break
+            chunks.append(data)
+            remaining -= len(data)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def write_regular(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) |
+                 getattr(os, "O_NONBLOCK", 0), 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("no es archivo regular")
+        view = memoryview(data)
+        while view:
+            count = os.write(fd, view)
+            view = view[count:]
+    finally:
+        os.close(fd)
+
+
+def isolation_block(code, log_text):
+    reason = next((line[:1000] for line in log_text.splitlines()
+                   if line.startswith("LC_ISOLATION_FAIL ")), None)
+    return ("blocked", reason or "LC_ISOLATION_FAIL código 78") if code == 78 or reason else None
 
 
 def get_id(obj, *names):
@@ -139,27 +187,27 @@ def build_prompt(mission):
 
 def run_process(mission, attempt_n, workdir, worker):
     mid = int(get_id(mission, "mission_id", "id"))
-    minutes = max(1, int(mission.get("max_minutes", 60)))
+    minutes = int(mission.get("max_minutes", 60))
+    if not 5 <= minutes <= 180:
+        raise RuntimeError("max_minutes fuera de rango (5..180)")
     sandbox = mission.get("sandbox")
     if sandbox not in ("read-only", "workspace-write"):
         raise RuntimeError("sandbox ausente o inválido")
-    if not shutil.which(CODEX_BIN):
-        raise RuntimeError("binario de Codex no existe o no es ejecutable")
-    cmd = [CODEX_BIN, "exec", "--skip-git-repo-check", "-s", sandbox]
-    if mission.get("network") is True:
-        cmd += ["-c", "sandbox_workspace_write.network_access=true"]
-    cmd += ["-C", str(workdir), "-o", "out.txt", "-"]
+    if not shutil.which(MISSION_EXECUTOR):
+        raise RuntimeError("ejecutor aislado no existe o no es ejecutable")
+    # The privileged helper accepts only numeric mission/attempt ids. It selects
+    # the fixed work root, codex binary and systemd properties itself.
+    cmd = [MISSION_EXECUTOR, "run", str(mid), str(attempt_n),
+           "network" if mission.get("network") is True else "offline",
+           "worktree" if workdir.parent.name == ".worktrees" else "artifact", sandbox, str(minutes)]
     log_path = workdir / "codex.log"
     child_env = minimal_child_env()
-    with log_path.open("wb") as log:
-        proc = subprocess.Popen(cmd, cwd=workdir, env=child_env, stdin=subprocess.PIPE, stdout=log,
+    log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) |
+                     getattr(os, "O_NONBLOCK", 0), 0o600)
+    with os.fdopen(log_fd, "wb") as log:
+        proc = subprocess.Popen(cmd, cwd=workdir, env=child_env, stdin=subprocess.DEVNULL, stdout=log,
                                 stderr=subprocess.STDOUT, start_new_session=True)
-        prompt = build_prompt(mission).encode()
-        try:
-            proc.stdin.write(prompt)
-            proc.stdin.close()
-        except BrokenPipeError:
-            pass
+        proc.mission_unit = (mid, attempt_n)
         deadline = time.monotonic() + minutes * 60 * TIME_SCALE
         next_hb = time.monotonic() + HEARTBEAT_SECONDS * TIME_SCALE
         last_heartbeat_ok = time.monotonic()
@@ -205,17 +253,31 @@ def run_process(mission, attempt_n, workdir, worker):
     report_path = workdir / "REPORT.md"
     report = ""
     try:
-        report = report_path.read_bytes()[:REPORT_LIMIT].decode("utf-8", "replace")
+        report = read_regular(report_path, REPORT_LIMIT).decode("utf-8", "replace")
     except OSError:
         pass
+    # Validate the optional Codex output with the same no-follow regular-file gate.
+    try:
+        read_regular(workdir / "out.txt", TAIL_LIMIT)
+    except OSError:
+        pass
+    log_tail = tail(log_path)
+    blocked = isolation_block(code, log_tail)
+    if blocked:
+        outcome = "blocked"
+        diagnosis_override = blocked[1]
     diagnosis = diagnosis_override or (report.splitlines()[0][:1000] if report else ("timeout" if outcome == "timeout" else
                   "cancelled" if outcome == "cancelled" else f"codex exit code {code}"))
     if outcome == "ok" and not report:
         outcome, diagnosis = "error", "Falta REPORT.md"
-    return outcome, code, report, diagnosis, tail(log_path)
+    return outcome, code, report, diagnosis, log_tail
 
 
 def kill_group(proc):
+    if hasattr(proc, "mission_unit"):
+        mid, attempt_n = proc.mission_unit
+        subprocess.run([MISSION_EXECUTOR, "stop", str(mid), str(attempt_n)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -241,15 +303,19 @@ def mission_workdir(mission):
         if previous.is_dir():
             copied = 0
             for src in previous.rglob("*"):
-                if not src.is_file() or src.name in ("codex.log", "out.txt"):
+                try:
+                    source_bytes = read_regular(src, 50 * 1024 * 1024)
+                except OSError:
                     continue
-                size = src.stat().st_size
+                if src.name in ("codex.log", "out.txt"):
+                    continue
+                size = len(source_bytes)
                 if copied + size > 50 * 1024 * 1024:
                     break
                 dst = artifact_dir / src.relative_to(previous)
-                if not dst.exists():
+                if not dst.exists() and not dst.is_symlink():
                     dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, dst)
+                    write_regular(dst, source_bytes)
                     copied += size
     if copied:
         mission["resume_note"] = f"Se copiaron {copied} bytes del intento {n-1}; revisa AVANCE.txt y los demás archivos heredados."
@@ -316,9 +382,12 @@ def dispatch_once(worker=WORKER):
             raise RuntimeError("sandbox ausente o inválido")
         if mission["network"] is None or not isinstance(mission["network"], bool):
             raise RuntimeError("dato de seguridad inválido: network")
-        if not shutil.which(CODEX_BIN):
-            raise RuntimeError("binario de Codex no existe o no es ejecutable")
+        if not shutil.which(MISSION_EXECUTOR):
+            raise RuntimeError("ejecutor aislado no existe o no es ejecutable")
         workdir, n, git_context = mission_workdir(mission)
+        # Stage a mode-restricted prompt; the privileged broker copies it as a
+        # regular file and does not accept prompt text in its control protocol.
+        (workdir / ".lc-prompt").write_text(build_prompt(mission), encoding="utf-8")
         n = int(taken.get("attempt_n") or n)
         # Recheck the control plane after all preparation and immediately before launch.
         check = as_dict(sql_call("launch_control.mision_latido",
@@ -338,8 +407,11 @@ def dispatch_once(worker=WORKER):
             (artifact_dir / "ANTERIOR.patch").write_bytes(patch.stdout)
         for name in ("REPORT.md", "codex.log", "out.txt"):
             source = wt / name
-            if source.is_file():
-                shutil.copy2(source, artifact_dir / name)
+            try:
+                data = read_regular(source, REPORT_LIMIT if name == "REPORT.md" else 50 * 1024 * 1024)
+            except OSError:
+                continue
+            write_regular(artifact_dir / name, data)
         subprocess.run(["git", "-C", str(base), "worktree", "remove", "--force", str(wt)],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=minimal_child_env(), check=False)
         subprocess.run(["git", "-C", str(base), "worktree", "prune"],
