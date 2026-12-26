@@ -1,13 +1,14 @@
 [Unit]
 Description=Launch Control MCP server
-After=network.target
+After=network-online.target postgresql.service
+Wants=network-online.target
 
 [Service]
 Type=simple
 User=lc-mcp
 Group=lc-mcp
+SupplementaryGroups=lc-ops
 WorkingDirectory=/opt/launch-control
-Environment=LC_MCP_PUBLIC_URL=https://127.0.0.1/lc-mcp
 EnvironmentFile=/etc/launch-control/lc-mcp.env
 ExecStart=/usr/bin/python3 -m mcp.main
 Restart=on-failure
@@ -26,6 +27,14 @@ LockPersonality=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
 RestrictSUIDSGID=yes
 RestrictRealtime=yes
 

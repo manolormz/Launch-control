@@ -1,5 +1,19 @@
-# Include this block inside the existing site block. Caddy removes /lc-mcp
-# before forwarding; the MCP server listens only on loopback.
+# Insert inside the existing https://<IP-pública> site. The installer performs
+# this insertion and wraps code-server's reverse_proxy in a fallback handle.
+# Keep the well-known prefixes intact for OAuth discovery.
+# lc-mcp inicio
+handle /.well-known/oauth-protected-resource/lc-mcp* {
+	reverse_proxy 127.0.0.1:8765
+}
+handle /.well-known/oauth-authorization-server/lc-mcp* {
+	reverse_proxy 127.0.0.1:8765
+}
 handle_path /lc-mcp/* {
 	reverse_proxy 127.0.0.1:8765
 }
+# lc-mcp fin
+
+# The original code-server reverse_proxy is a sibling fallback, outside markers:
+# handle {
+#     reverse_proxy 127.0.0.1:8080
+# }

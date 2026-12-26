@@ -4,7 +4,7 @@ Description=Socket for typed Launch Control operations broker
 [Socket]
 ListenStream=/run/lc-ops-broker.sock
 SocketUser=root
-SocketGroup=lc-mcp
+SocketGroup=lc-ops
 SocketMode=0660
 Accept=yes
 MaxConnections=16
