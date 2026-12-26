@@ -71,11 +71,12 @@ class OpsTests(unittest.TestCase):
         self.assertTrue(plan["on_branch"]); self.assertTrue(plan["patch_clean"])
         result = app.dispatch("ana", "deploy_commit", {"repo": "postulador-mx", "sha": new})
         self.assertEqual(result["status"], "deployed")
-        self.assertEqual(deployed.read_text().strip(), new)
+        self.assertTrue(deployed.read_text().startswith(new + " "))
+        self.assertIn("operador ana", deployed.read_text())
         self.assertTrue(broker.op_deployment_verify({})["md5_match"])
         backup = result["backup_id"]
         app.dispatch("ana", "rollback", {"repo": "postulador-mx", "backup_id": backup})
-        self.assertEqual(deployed.read_text().strip(), old)
+        self.assertEqual(deployed.read_text().split()[0], old)
 
     def test_approval_owner_payload_expiry_and_reuse(self):
         tmp, cfg, runner, old, new, *_ = self._fixture(); self.addCleanup(tmp.cleanup)

@@ -1,59 +1,32 @@
-# Despliegue del paquete MCP
+# Despliegue de Launch Control MCP
 
-## Requisitos y límites
+## Instalación
 
-Ubuntu con systemd, Python 3, `psql`, Caddy 2 activo y `/etc/launch-control/store.env` legible por root, modo `0600`, dueño `atalaya`. El archivo debe definir `STORE_URL`; `LC_ADMIN_DB_URL` puede definir una URL administrativa separada para migrar. La cuenta que ejecuta psql necesita `CREATE` en el esquema `launch_control` y permisos para las tablas; el script aplica los dos SQL con `ON_ERROR_STOP` y una transacción. Si el rol no tiene esos permisos, la ejecución termina antes de tocar el host: aplique `db/mcp_auth.sql` y `db/mcp_oauth.sql` por la vía de migración aprobada y vuelva con `--sin-sql`.
+`deploy/mcp_instalar.sh --dry-run` es el modo predeterminado. `--aplicar` instala el paquete. El instalador solo reemplaza `/opt/launch-control/mcp/` y `/opt/launch-control/bin/lc-ops-broker`; elimina primero `mcp/` para evitar módulos obsoletos, excluye `test_*.py` y `__pycache__`, y preserva los otros binarios de `bin/`. El servicio usa `WorkingDirectory=/opt/launch-control` y `python3 -m mcp.main`.
 
-El instalador espera el Caddyfile actual con `default_sni` y `reverse_proxy 127.0.0.1:8080` en el sitio HTTPS existente. No abre puertos. El listener MCP queda en loopback 8765. `lc-mcp` no pertenece a `sudo` ni a `docker`; usa el grupo `lc-ops` únicamente para conectar al socket Unix.
+Antes de reemplazar, guarda solo `mcp/` y `bin/lc-ops-broker` que estén presentes. El modo de prueba `LC_MCP_PACKAGE_TEST=1 LC_MCP_PREFIX=<directorio-temporal>` instala únicamente el paquete en ese destino falso. El instalador también copia las unidades, crea directorios de estado y conserva el flujo existente de Caddy/SQL. No abre puertos; MCP queda en loopback.
 
-## Instalar
+El paquete `mcp` resuelve al código instalado porque systemd fija `WorkingDirectory=/opt/launch-control`, que tiene prioridad en la búsqueda de módulos Python.
 
-Desde el checkout del host:
+Requisitos de aplicación: Ubuntu, systemd, Caddy 2, Python 3, `/usr/bin/psql`, `/etc/launch-control/store.env` en modo 0600 y con propietario `atalaya`. El instalador no crea un rol de base de datos. `STORE_URL` usa `lc_agent`; `db/mcp_auth.sql` y `db/mcp_oauth.sql` otorgan permisos mínimos sobre tablas `mcp_*` si el rol existe y revocan `PUBLIC`, `anon` y `authenticated`.
 
-```sh
-./deploy/mcp_instalar.sh                 # dry-run predeterminado
-sudo ./deploy/mcp_instalar.sh --aplicar  # instala, no arranca
-sudo ./deploy/mcp_instalar.sh --aplicar --arrancar
+## Configuración del broker
+
+`etc/lc-ops.json.example` apunta a:
+
+```text
+host_src=/opt/postulador-mx/src
+deployed_file=/opt/postulador-mx/DEPLOYED
+checkout=/home/atalaya/claude/postulador-mx
+applications_file=/opt/postulador-mx/data/postulaciones.jsonl
+container=postulador-mx-postulador-1
+docker_deploy=true
 ```
 
-La instalación crea un respaldo `/var/backups/launch-control/<UTC>-mcp/` antes de cambiar Caddy o destinos existentes. `lc-mcp.env` se instala con modo `0600`, dueño `lc-mcp`; contiene `STORE_URL`, `LC_MCP_PUBLIC_URL`, loopback port, socket y clave aleatoria. Sus valores no se imprimen. Si `lc-ops.json` ya existe, se conserva. El ejemplo del repo contiene rutas simuladas y debe ser revisado y ajustado por el administrador para rutas reales antes de habilitar operaciones del broker.
+El broker corre como root porque controla Docker. MCP solo accede al socket Unix de operaciones y no recibe acceso a Docker. La unidad broker permite escritura en el checkout porque `git fetch` actualiza referencias ahí, y permite lectura del HOME de `atalaya` para que Git acceda a credenciales configuradas. Git se ejecuta con `shell=False`, `-c safe.directory=<checkout>` y un entorno acotado: `HOME=/home/atalaya`, `GIT_TERMINAL_PROMPT=0` y `PATH` fijo de `git_env`. Se eligió esta variante en vez de `runuser`: mantiene argv controlados por el broker y permite validar con el ejecutor inyectable el directorio seguro y entorno exactos.
 
-La validación de Caddy se ejecuta en una copia temporal antes de instalar. Si la validación falla no se reemplaza el archivo. Si `systemctl reload caddy` falla, el script restaura el respaldo y vuelve a intentar recargar.
+El broker aplica parches con argv fijos. Solo cambia archivos bajo `src/`, respalda host y contenedor, ejecuta las suites permitidas, verifica MD5 y actualiza `DEPLOYED` con SHA y operador autenticado. Los archivos creados y eliminados se reflejan en el rollback automático y manual. `applications_tail` lee como máximo 100 líneas y devuelve `at`, `portal`, `title`, `company`, `location`, `status` y `detail` truncado a 200 caracteres; `applications_stats` cuenta estados y días dentro de los últimos 14 días. Ninguna de las dos devuelve correo, teléfono o domicilio.
 
-## Verificar
+## Pruebas y límite
 
-```sh
-sudo ./deploy/mcp_verificar.sh
-```
-
-El verificador solo consulta estado HTTP, systemd y permisos. Requiere que ambas unidades estén activas, incluido `lc-ops-broker.socket`; `/healthz`, ambos well-known OAuth, `401 + WWW-Authenticate` sin token y la raíz code-server deben responder. Imprime el puntaje de `systemd-analyze security lc-mcp.service` y falla si `lc-mcp` aparece en `docker` o `sudo`.
-
-**Estado actual de integración:** `mcp/server.py` no implementa `/healthz` y su metadata OAuth actual está en `/lc-mcp/.well-known/...`, no en los dos well-known estándar que verifica este paquete. `mcp/main.py` actualmente no inicializa OAuth. El almacén OAuth del código es en memoria. Esas interfaces requieren integración en los archivos MCP antes de que los checks OAuth/health y DCR sean satisfactorios. La prueba de paquete en este repo valida sintaxis y transformación Caddy; no simula un daemon instalado.
-
-## Reversa
-
-Para restaurar literalmente el Caddyfile y los destinos que existían antes de instalar:
-
-```sh
-sudo ./deploy/mcp_reversa.sh --respaldo /var/backups/launch-control/<UTC>-mcp
-```
-
-Sin `--respaldo`, elimina el bloque MCP marcado y conserva el sitio. La reversa detiene y deshabilita `lc-mcp` y el socket; valida y recarga Caddy. Conserva usuario y tablas. Solo si se solicita explícitamente, `--borrar-datos` elimina las cinco tablas OAuth/operadores/grants en una transacción. No borra el usuario ni los archivos de configuración.
-
-## Operación diaria
-
-Cargue `STORE_URL` desde el archivo protegido y ejecute `scripts/lc-mcp-operador` con sudo o un rol DB autorizado:
-
-```sh
-set -a; . /etc/launch-control/store.env; set +a
-scripts/lc-mcp-operador alta ana operador
-scripts/lc-mcp-operador permiso ana postulador-mx service.read
-scripts/lc-mcp-operador permiso ana postulador-mx deploy.read
-scripts/lc-mcp-operador rotar ana
-scripts/lc-mcp-operador baja ana
-scripts/lc-mcp-operador listar
-```
-
-`alta` y `rotar` imprimen un token aleatorio de 256 bits una sola vez; entréguelo por un canal seguro y no lo copie a logs. Se persiste únicamente SHA-256. `baja` y `rotar` revocan access/refresh tokens OAuth y eliminan authorization codes de ese operador. `permiso` agrega o desactiva un grant exacto; `*` solo funciona como scope explícito. El tipo de alta (`owner`, `operador`, `consulta`) es una etiqueta operativa y no crea grants: asigne cada permiso expresamente.
-
-El broker se ejecuta como root porque necesita Docker y escritura de despliegue. El grupo Docker da esencialmente control root: un proceso con acceso a `/run/docker.sock` puede montar el host y cambiar archivos. Por eso solo `lc-ops-broker@.service` accede a ese socket y `lc-mcp` solo puede enviar mensajes de protocolo al socket lc-ops. La unidad broker limita escrituras con `ReadWritePaths` a `/opt/postulador-mx`, `/var/lib/lc-ops-backups`, `/var/lib/lc-ops-stage`, `/var/lib/lc-ops` y el socket Docker; `ProtectSystem=strict`, `ProtectHome=read-only`, `NoNewPrivileges`, runtime máximo y filtros de syscall reducen el resto de superficie. Estas barreras no hacen que Docker sea un privilegio bajo: mantenga el ejecutable, config y unidad root-owned, revise allowlists, y no permita `argv`, comandos, SQL o rutas libres.
+Prueba local: `python3 -m unittest discover -s mcp -p 'test_*.py'`, `node run.mjs db/schema_base.sql db/missions.sql db/mcp_auth.sql db/mcp_oauth.sql db/mcp_test.sql`, `bash tests/mcp_paquete.sh` y `deploy/mcp_instalar.sh --dry-run`. El test HTTP inicia `mcp.main` en puerto efímero, utiliza un `psql` falso y un broker Unix temporal. No prueba root, servicios, PostgreSQL, Caddy ni Docker reales.

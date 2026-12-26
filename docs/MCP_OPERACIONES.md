@@ -1,52 +1,19 @@
-# Operaciones MCP con broker tipado
+# Operaciones MCP y broker tipado
 
-## Herramientas
+El catálogo final y sus permisos están en `docs/MCP_HERRAMIENTAS.md`. Las lecturas de servidor, servicios, contenedores, logs, despliegues y postulaciones tienen `readOnlyHint: true`. Los nombres de `tools/list` se unen sin duplicados desde `mcp/server.py` y `mcp/ops.py`.
 
-Todas rechazan propiedades extra y requieren grant independiente. El broker vuelve a validar la operación y la allowlist. Solo las lecturas llevan `readOnlyHint`.
+Las herramientas privilegiadas cruzan el socket Unix `/run/lc-ops-broker.sock`. El protocolo acepta únicamente una operación enumerada y argumentos estructurados. Broker valida repositorios, contenedores, servicios, SHA, operador y respaldo contra allowlists/config. No acepta comandos, SQL ni rutas libres; ejecuta argv constantes con `shell=False`.
 
-| Herramienta | Permiso | Efecto |
-|---|---|---|
-| `server_status` | `server.read` | Carga, memoria, uso por filesystem, uptime y estado de servicios configurados. |
-| `containers_status` | `service.read` | Estado, imagen, inicio y marcador DEPLOYED de contenedores permitidos. |
-| `container_logs` | `service.logs` | 1–200 líneas con censura en broker antes de retornar. |
-| `deploy_plan` | `deploy.read` | fetch, SHA actual/destino, archivos, ancestro de rama y comprobación sin cambios. |
-| `deploy_request` | `deploy.request` | Crea aprobación pendiente; no realiza despliegue. |
-| `deploy_execute` | `deploy.execute` | Solo procesa una aprobación aprobada, vigente, no reutilizada y con payload igual. |
-| `deployment_verify` | `deploy.read` | SHA desplegado y MD5 comparativo host/contenedor. |
-| `backups_list` | `deploy.read` | Identificadores de respaldos. |
-| `rollback_request` / `rollback_execute` | `deploy.rollback` | Solicitud y restauración aprobadas por ID de respaldo. |
-| `service_restart_request` / `service_restart_execute` | `service.restart` | Solicitud y reinicio aprobado de servicio/contenedor permitido. |
+## Deploy de postulador-mx
 
-## Aprobación
+`deploy_plan` realiza fetch, verifica que el SHA sea ancestro de `origin/main`, calcula archivos y comprueba el diff. `deploy_commit` toma respaldo del host y contenedor, prepara staging con el diff limitado a `src/`, ejecuta suites de config, importa `src/run.js`, revisa `node --check`, copia archivos modificados/deleted individualmente y compara MD5 host/contenedor. Actualiza `DEPLOYED` con el operador derivado del token. Los archivos nuevos y eliminados se restauran en rollback automático y manual.
 
-El adaptador `ApprovalAdapter.request(kind, summary, payload, requested_by, project)` corresponde a
-`launch_control.pedir_aprobacion(p_kind, p_summary, p_detail, p_payload, p_requested_by, p_project)`;
-la función devuelve `approval_id`. El adaptador de producción debe consultar `launch_control.approvals`
-por ese id y mapear `status`, `requested_by`, `decided_by`, `payload` y `expires_at`. El broker tiene que
-usar su propia consulta de solo lectura para volver a comprobar el registro; no debe confiar en los datos
-reenviados por el proceso MCP. Actualmente el repositorio solo define la función de inserción y la tabla,
-no un adaptador PostgreSQL de aprobaciones. Ejecución requiere decisión de otra identidad, no caducidad,
-payload igual y consumo idempotente. El registro de aprobaciones de producción requiere consumo atómico
-(claim de approval_id) compartido entre instancias; el set en memoria cubre solo proceso único.
+El broker llama Git con `-c safe.directory=<checkout>`, `HOME=/home/atalaya`, `GIT_TERMINAL_PROMPT=0`, `PATH` de config y `shell=False`. La unidad permite escribir en el checkout para fetch y usa `ProtectHome=read-only` para que Git pueda leer las credenciales de atalaya; `ReadWritePaths` habilita el clon indicado.
 
-## Privilegios y despliegue
+## Postulaciones
 
-El socket es `root:lc-mcp`, modo `0660`; el proceso MCP debe pertenecer a `lc-mcp`, sin sudo ni grupo
-docker. El broker necesita Docker para inspeccionar/logs/reiniciar el contenedor. Docker equivale a
-privilegio root, por lo que darle grupo `docker` al MCP sería demasiado amplio. Se propone broker root
-con `NoNewPrivileges`, filesystem estricto y `ReadWritePaths` acotados; es privilegiado para operar en
-`/opt/postulador-mx` y el socket Docker, y no recibe comandos. Ajustar la unidad en host para exponer el
-socket Docker y limitar rutas reales. Una alternativa es una identidad dedicada con ACL Docker, que sigue
-siendo equivalente a root. No se debe instalar la unidad hasta cerrar la validación del broker descrita abajo.
+`applications_recent(limit)` lee las últimas 1–100 líneas de `applications_file`, devuelve únicamente `at`, `portal`, `title`, `company`, `location`, `status`, `detail`, censura contacto/domicilio y corta `detail` a 200 caracteres. `applications_stats()` cuenta por `status` y día durante los últimos 14 días. Ninguna herramienta procesa o envía postulaciones.
 
-La unidad incluida restringe capacidades de Linux, pero acceso Docker y escrituras de reemplazo deben
-probarse con la configuración del host antes de instalar. El despliegue de `postulador-mx` trabaja sobre
-una copia de `/opt/postulador-mx/src`, aplica únicamente `git diff <DEPLOYED> <sha> -- src`, y aborta
-si `git apply --check` falla. Nunca copia el árbol del repositorio. La configuración fija el contenedor
-`postulador-mx-postulador-1`, las dos suites permitidas y la rama `origin/main`.
+## Aprobación y auditoría
 
-El flujo respaldará `/opt/postulador-mx/src` y `/app/src`, montará el staging en `/tmp/lc-deploy-<id>`,
-ejecutará `node --test`, importación y `node --check` antes de cambiar producción, y transferirá solo
-archivos modificados. Los fallos durante la sustitución activan restauración desde ambos respaldos y
-verificación MD5. Las salidas externas se limitan y censuran. La prueba local con Git y `docker` falso
-valida la traducción a directorios temporales; no acredita el daemon ni el contenedor de producción.
+La configuración de ejemplo establece `approval.deploy`, `approval.rollback` y `approval.restart` en `none`; la app MCP usa `LC_MCP_APPROVAL_POLICY` y asume `none` si no existe. Cada escritura exitosa bajo modo `none` genera fila en `launch_control.audit`; las herramientas de operaciones insertan además alerta en `launch_control.alerts`. Broker `peer`/`owner` se cierra con rechazo si no hay aprobación durable. No debe habilitarse hasta cablear ese adaptador.

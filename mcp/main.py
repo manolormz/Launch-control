@@ -19,15 +19,11 @@ def main():
  except json.JSONDecodeError as exc: raise RuntimeError('LC_MCP_APPROVAL_POLICY debe ser JSON') from exc
  if not isinstance(policies,dict) or any(v not in ('none','peer','owner') for v in policies.values()): raise RuntimeError('política de aprobación inválida')
  if len(os.environ['LC_MCP_STATE_KEY'])<32: raise RuntimeError('LC_MCP_STATE_KEY debe tener al menos 32 caracteres')
- # Integration point owned by the OAuth implementation: delayed import prevents
- # MCP core from failing to load while that module is being developed.
- try:
-  from .oauth import PostgresOAuthStore, OAuthServer
- except (ImportError, AttributeError) as exc:
-  raise RuntimeError('Falta PostgresOAuthStore en mcp/oauth.py; integrar el almacén OAuth Postgres') from exc
+ from .oauth_pg import PostgresOAuthStore
+ from .oauth import OAuthServer
  store=PostgresStore(os.environ['STORE_URL'])
- try: oauth_store=PostgresOAuthStore(os.environ['STORE_URL'],state_key=os.environ['LC_MCP_STATE_KEY'])
- except TypeError as exc: raise RuntimeError('PostgresOAuthStore debe aceptar (store_url, state_key=...)') from exc
+ oauth_store=PostgresOAuthStore(os.environ['STORE_URL'])
  app=MCPApplication(store,broker=UnixBrokerClient(socket_path),approval_policy=policies)
- serve(host,port,app,oauth=OAuthServer(oauth_store,os.environ['LC_MCP_PUBLIC_URL']))
+ redirects=tuple(x for x in os.environ.get('LC_MCP_OAUTH_REDIRECTS','').split(',') if x)
+ serve(host,port,app,oauth=OAuthServer(oauth_store,os.environ['LC_MCP_PUBLIC_URL'],allowed_redirects=redirects or None,state_key=os.environ['LC_MCP_STATE_KEY']))
 if __name__=='__main__': main()

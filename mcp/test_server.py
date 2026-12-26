@@ -86,7 +86,7 @@ class MCPTests(unittest.TestCase):
 
  def test_psql_fixed_argv_and_bound_variables(self):
   seen=[]
-  class Result: stdout='t\n'
+  class Result: stdout='t\n'; returncode=0; stderr=''
   def fake(argv,**kw): seen.append((argv,kw)); return Result()
   db=PostgresStore('postgresql://not-real/db',run=fake)
   db.allowed("op'; DROP TABLE x",'p','fleet.read')
@@ -96,7 +96,7 @@ class MCPTests(unittest.TestCase):
 
  def test_psql_fixed_mission_and_request_sql(self):
   seen=[]
-  class Result: stdout='{"mission_id":4}'
+  class Result: stdout='{"mission_id":4}'; returncode=0; stderr=''
   def fake(argv,**kw): seen.append((argv,kw)); return Result()
   db=PostgresStore('postgresql://not-real/db',run=fake)
   args={'project':'kentra','title':'t','prompt':'p'}

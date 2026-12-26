@@ -14,6 +14,24 @@ esac; done
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 ACTION() { if [ "$DRY" -eq 1 ]; then printf '+ '; printf '%s ' "$@"; printf '\n'; else "$@"; fi; }
 err() { echo "mcp_instalar: $*" >&2; exit 1; }
+install_package() {
+  prefix=$1
+  rm -rf "$prefix/mcp"
+  if [ "${LC_MCP_PACKAGE_TEST:-0}" = 1 ]; then install -d -m 0755 "$prefix/mcp" "$prefix/bin"
+  else install -d -o root -g root -m 0755 "$prefix/mcp" "$prefix/bin"; fi
+  cp -a "$ROOT/mcp/." "$prefix/mcp/"
+  find "$prefix/mcp" -type d -name __pycache__ -prune -exec rm -rf {} +
+  find "$prefix/mcp" -type f -name 'test_*.py' -delete
+  if [ "${LC_MCP_PACKAGE_TEST:-0}" = 1 ]; then install -m 0755 "$ROOT/bin/lc-ops-broker" "$prefix/bin/lc-ops-broker"
+  else install -o root -g root -m 0755 "$ROOT/bin/lc-ops-broker" "$prefix/bin/lc-ops-broker"; fi
+}
+
+# Package-only fixture mode; used solely by tests with an isolated fake prefix.
+if [ "${LC_MCP_PACKAGE_TEST:-0}" = 1 ]; then
+  [ -n "${LC_MCP_PREFIX:-}" ] || err 'LC_MCP_PREFIX requerido para fixture'
+  install_package "$LC_MCP_PREFIX"
+  exit 0
+fi
 
 # Resolve and render Caddy config using only Python's standard library. The helper
 # is also exercised by tests with a fixture and never accepts arbitrary directives.
@@ -79,7 +97,7 @@ if [ "$DRY" -eq 1 ]; then
   echo "Dry run exacto (sin cambios):"
   echo "1. prerequisitos: id -u=0, /usr/bin/python3, /usr/bin/psql, /usr/bin/systemctl, /usr/bin/caddy, /etc/launch-control/store.env, /etc/caddy/Caddyfile"
   if [ "$NO_SQL" -eq 0 ]; then echo "2. SQL atómico: psql <LC_ADMIN_DB_URL|STORE_URL> -X -q -v ON_ERROR_STOP=1 -1 -f db/mcp_auth.sql -f db/mcp_oauth.sql"; else echo "2. SQL omitido por --sin-sql"; fi
-  echo "3. respaldo: /var/backups/launch-control/<UTC>-mcp/{Caddyfile,opt-launch-control,lc-mcp.env,lc-ops.json,unidades existentes}"
+  echo "3. respaldo: /var/backups/launch-control/<UTC>-mcp/{Caddyfile,mcp,bin-lc-ops-broker,lc-mcp.env,lc-ops.json,unidades existentes}"
   echo "4. groupadd --system lc-ops; useradd --system --shell /usr/sbin/nologin --user-group lc-mcp; usermod -g lc-mcp -G lc-ops lc-mcp"
   echo "5. crear lc-mcp.env modo 0600, dueño lc-mcp (STORE_URL, LC_MCP_PUBLIC_URL, LC_MCP_LISTEN, LC_MCP_PORT, LC_OPS_SOCKET, clave aleatoria; valores secretos ocultos)"
   echo "6. instalar código en /opt/launch-control, ejemplo etc/lc-ops.json.example si falta, tres unidades en /etc/systemd/system"
@@ -122,7 +140,8 @@ STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 BACKUP=/var/backups/launch-control/${STAMP}-mcp
 install -d -o root -g root -m 0700 "$BACKUP"
 cp -a /etc/caddy/Caddyfile "$BACKUP/Caddyfile"
-if [ -e /opt/launch-control ]; then cp -a /opt/launch-control "$BACKUP/opt-launch-control"; fi
+if [ -e /opt/launch-control/mcp ]; then cp -a /opt/launch-control/mcp "$BACKUP/mcp"; fi
+if [ -e /opt/launch-control/bin/lc-ops-broker ]; then cp -a /opt/launch-control/bin/lc-ops-broker "$BACKUP/bin-lc-ops-broker"; fi
 for f in /etc/launch-control/lc-mcp.env /etc/launch-control/lc-ops.json /etc/systemd/system/lc-mcp.service /etc/systemd/system/lc-ops-broker.socket /etc/systemd/system/lc-ops-broker@.service; do [ ! -e "$f" ] || cp -a "$f" "$BACKUP/$(basename "$f")"
 done
 [ "$(getent group lc-ops || true)" ] || groupadd --system lc-ops
@@ -151,7 +170,7 @@ with open(sys.argv[1],'w',encoding='utf8') as f:
 PY
 install -o lc-mcp -g lc-mcp -m 0600 "$TMPENV" /etc/launch-control/lc-mcp.env
 rm -f "$TMPENV"; unset STORE_URL LC_ADMIN_DB_URL STATE_KEY DB_URL SNI
-cp -a "$ROOT/." /opt/launch-control/
+install_package /opt/launch-control
 for unit in lc-mcp.service lc-ops-broker.socket lc-ops-broker@.service; do install -o root -g root -m 0644 "$ROOT/systemd/$unit" "/etc/systemd/system/$unit"; done
 TMP=$(mktemp); trap 'rm -f "$TMP"' EXIT HUP INT TERM
 render_caddy /etc/caddy/Caddyfile "$TMP"

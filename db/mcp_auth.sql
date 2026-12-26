@@ -37,3 +37,17 @@ CREATE TABLE IF NOT EXISTS launch_control.mcp_requests (
 );
 CREATE INDEX IF NOT EXISTS mcp_requests_pending_expiry ON launch_control.mcp_requests(expires_at) WHERE status='pending';
 COMMENT ON TABLE launch_control.mcp_requests IS 'Solicitudes MCP peer con consumo de una sola vez; nunca contiene bearer tokens.';
+
+DO $$ DECLARE r text; BEGIN
+  REVOKE ALL ON launch_control.mcp_operators, launch_control.mcp_grants, launch_control.mcp_requests FROM PUBLIC;
+  FOREACH r IN ARRAY ARRAY['anon','authenticated'] LOOP
+    IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname=r) THEN
+      EXECUTE format('REVOKE ALL ON launch_control.mcp_operators, launch_control.mcp_grants, launch_control.mcp_requests FROM %I',r);
+    END IF;
+  END LOOP;
+  IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='lc_agent') THEN
+    GRANT SELECT ON launch_control.mcp_operators, launch_control.mcp_grants TO lc_agent;
+    GRANT SELECT, INSERT, UPDATE ON launch_control.mcp_requests TO lc_agent;
+    GRANT USAGE, SELECT ON SEQUENCE launch_control.mcp_requests_id_seq TO lc_agent;
+  END IF;
+END $$;

@@ -84,12 +84,14 @@ DO $$ DECLARE r text; BEGIN
       EXECUTE format('REVOKE ALL ON FUNCTION launch_control.mcp_oauth_rotate(text,text,text,text,timestamptz,timestamptz,timestamptz) FROM %I',r);
     END IF;
   END LOOP;
-  IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='lc_mcp') THEN
-    GRANT SELECT,INSERT ON launch_control.mcp_oauth_clients TO lc_mcp;
-    GRANT SELECT ON launch_control.mcp_operators TO lc_mcp;
-    GRANT SELECT,INSERT,UPDATE,DELETE ON launch_control.mcp_oauth_codes,launch_control.mcp_oauth_tokens,launch_control.mcp_oauth_csrf,launch_control.mcp_oauth_attempts TO lc_mcp;
-    GRANT EXECUTE ON FUNCTION launch_control.mcp_oauth_attempt_allowed(text,text,timestamptz) TO lc_mcp;
-    GRANT EXECUTE ON FUNCTION launch_control.mcp_oauth_register(text,jsonb,integer) TO lc_mcp;
-    GRANT EXECUTE ON FUNCTION launch_control.mcp_oauth_rotate(text,text,text,text,timestamptz,timestamptz,timestamptz) TO lc_mcp;
-  END IF;
+  FOREACH r IN ARRAY ARRAY['lc_agent','lc_mcp'] LOOP
+    IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname=r) THEN
+      EXECUTE format('GRANT SELECT,INSERT ON launch_control.mcp_oauth_clients TO %I',r);
+      EXECUTE format('GRANT SELECT ON launch_control.mcp_operators TO %I',r);
+      EXECUTE format('GRANT SELECT,INSERT,UPDATE,DELETE ON launch_control.mcp_oauth_codes,launch_control.mcp_oauth_tokens,launch_control.mcp_oauth_csrf,launch_control.mcp_oauth_attempts TO %I',r);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION launch_control.mcp_oauth_attempt_allowed(text,text,timestamptz) TO %I',r);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION launch_control.mcp_oauth_register(text,jsonb,integer) TO %I',r);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION launch_control.mcp_oauth_rotate(text,text,text,text,timestamptz,timestamptz,timestamptz) TO %I',r);
+    END IF;
+  END LOOP;
 END $$;

@@ -1,9 +1,11 @@
 {
   "approval": {"deploy": "none", "rollback": "none", "restart": "none"},
+  "applications_file": "/opt/postulador-mx/data/postulaciones.jsonl",
   "repos": {
     "postulador-mx": {
       "id": "postulador-mx",
       "checkout": "/home/atalaya/claude/postulador-mx",
+      "git_env": {"HOME": "/home/atalaya", "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
       "branch": "main",
       "docker_deploy": true,
       "deployed_file": "/opt/postulador-mx/DEPLOYED",

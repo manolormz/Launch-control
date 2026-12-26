@@ -4,11 +4,11 @@ import hashlib, json, os, subprocess
 from typing import Any, Callable
 
 class PostgresStore:
-    def __init__(self, store_url: str | None = None, run: Callable[..., Any] = subprocess.run, psql: str = "/usr/bin/psql"):
+    def __init__(self, store_url: str | None = None, run: Callable[..., Any] = subprocess.run, psql: str | None = None):
         self.store_url = store_url or os.environ.get("STORE_URL", "")
         if not self.store_url: raise ValueError("STORE_URL requerido")
         if not self.store_url.startswith(("postgres://", "postgresql://")): raise ValueError("STORE_URL debe ser una URL PostgreSQL")
-        self.run, self.psql = run, psql
+        self.run, self.psql = run, psql or os.environ.get("LC_MCP_PSQL_BIN", "/usr/bin/psql")
     def query(self, sql: str, **vars: str) -> str:
         if not sql.startswith(("SELECT ", "INSERT ", "UPDATE ", "WITH ")): raise ValueError("SQL no permitido")
         argv=[self.psql,self.store_url,"-X","-qAt","-v","ON_ERROR_STOP=1"]

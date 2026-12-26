@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 OPS = {"server_status", "containers_status", "container_logs", "deploy_plan", "deploy_commit", "deploy_execute",
-       "deployment_verify", "backups_list", "rollback", "rollback_execute", "service_restart", "service_restart_execute"}
+       "deployment_verify", "backups_list", "rollback", "rollback_execute", "service_restart", "service_restart_execute", "applications_tail", "applications_stats"}
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 REDACT = [
     (re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic)\s+)[^\s,;]+"), r"\1[REDACTED]"),
@@ -28,6 +28,8 @@ REDACT = [
     (re.compile(r"(?i)\b(password|passwd|token|secret|api[_-]?key)\b([\s=:]+)[^\s,;]+"), r"\1\2[REDACTED]"),
     (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|eyJ[A-Za-z0-9_-]{12,})\b"), "[REDACTED]"),
     (re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I), "[EMAIL]"),
+    (re.compile(r"(?<!\d)\+?\d[\d ()-]{7,}\d(?!\d)"), "[PHONE]"),
+    (re.compile(r"(?i)\b\d{1,6}\s+(?:[A-Za-z0-9.'-]+\s+){0,5}(?:street|st\.?|avenue|ave\.?|road|rd\.?|calle|colonia|c\.p\.?)\b[^\n,;]*"), "[ADDRESS]"),
 ]
 
 
@@ -56,6 +58,23 @@ class OpsBroker:
         self.approval_lookup = approval_lookup
         self.lock = threading.Lock()
         self.used: set[str] = set()
+
+    def _git(self, cfg, args, **kwargs):
+        checkout = cfg["checkout"]
+        env_cfg = cfg.get("git_env", {})
+        env = {"HOME": env_cfg.get("HOME", "/home/atalaya"),
+               "PATH": env_cfg.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+               "GIT_TERMINAL_PROMPT": "0"}
+        argv = ["/usr/bin/git", "-c", "safe.directory=" + checkout, *args]
+        return self.runner(argv, env=env, shell=False, **kwargs)
+
+    @staticmethod
+    def _safe_error(exc):
+        raw = str(exc).lower()
+        if "apply" in raw or "patch" in raw: return "parche no aplica"
+        if "test" in raw or "node" in raw: return "prueba falló"
+        if "ancestor" in raw or "origin/" in raw or "fuera de rama" in raw: return "SHA fuera de origin/main"
+        return "falló la operación"
 
     @contextmanager
     def _deploy_lock(self, cfg):
@@ -87,6 +106,10 @@ class OpsBroker:
 
     def call(self, op: str, args: dict[str, Any]) -> dict[str, Any]:
         if op not in OPS or not isinstance(args, dict): raise ValueError("operación inválida")
+        if op in ("applications_tail", "applications_stats"):
+            expected = {"limit"} if op == "applications_tail" else set()
+            if set(args) != expected: raise ValueError("argumentos inválidos")
+            return getattr(self, "op_" + op)(args)
         args = dict(args)
         approval = args.pop("_approval", None)
         legacy_approval_ops = ("deploy_execute", "rollback_execute", "service_restart_execute")
@@ -152,12 +175,12 @@ class OpsBroker:
         cfg = self._repo(args.get("repo")); sha = args.get("sha", "")
         if not isinstance(sha, str) or not SHA_RE.fullmatch(sha): raise ValueError("SHA inválido")
         cwd = cfg["checkout"]
-        _run(["/usr/bin/git", "-C", cwd, "fetch", "origin", cfg.get("branch", "main")], self.runner, 120)
+        self._git(cfg, ["-C", cwd, "fetch", "origin", cfg.get("branch", "main")], check=True, capture_output=True, text=True, timeout=120)
         current = Path(cfg["deployed_file"]).read_text().split()[0]
-        target = _run(["/usr/bin/git", "-C", cwd, "rev-parse", "--verify", sha + "^{commit}"], self.runner).strip()
-        ancestor = self.runner(["/usr/bin/git", "-C", cwd, "merge-base", "--is-ancestor", target, "origin/" + cfg.get("branch", "main")], check=False, capture_output=True, text=True, timeout=15, shell=False).returncode == 0
-        files = _run(["/usr/bin/git", "-C", cwd, "diff", "--name-only", current, target], self.runner).splitlines()
-        clean = self.runner(["/usr/bin/git", "-C", cwd, "diff", "--check", current, target], check=False, capture_output=True, text=True, timeout=15, shell=False).returncode == 0
+        target = self._git(cfg, ["-C", cwd, "rev-parse", "--verify", sha + "^{commit}"], check=True, capture_output=True, text=True, timeout=30).stdout.strip()
+        ancestor = self._git(cfg, ["-C", cwd, "merge-base", "--is-ancestor", target, "origin/" + cfg.get("branch", "main")], check=False, capture_output=True, text=True, timeout=15).returncode == 0
+        files = self._git(cfg, ["-C", cwd, "diff", "--name-only", current, target], check=True, capture_output=True, text=True, timeout=30).stdout.splitlines()
+        clean = self._git(cfg, ["-C", cwd, "diff", "--check", current, target], check=False, capture_output=True, text=True, timeout=15).returncode == 0
         return {"current": current, "target": target, "files": files, "on_branch": ancestor, "patch_clean": clean}
 
     def _backup(self, cfg: dict[str, Any], sha: str) -> str:
@@ -170,9 +193,9 @@ class OpsBroker:
         (dest / "DEPLOYED").write_text(Path(cfg["deployed_file"]).read_text() if Path(cfg["deployed_file"]).exists() else "")
         return ident
 
-    def _deploy(self, cfg: dict[str, Any], sha: str) -> dict[str, Any]:
+    def _deploy(self, cfg: dict[str, Any], sha: str, operator: str = "broker") -> dict[str, Any]:
         if cfg.get("docker_deploy"):
-            return self._deploy_docker(cfg, sha)
+            return self._deploy_docker(cfg, sha, operator)
         if not SHA_RE.fullmatch(sha): raise ValueError("SHA inválido")
         with self._deploy_lock(cfg):
             plan = self.op_deploy_plan({"repo": cfg["id"], "sha": sha})
@@ -185,12 +208,9 @@ class OpsBroker:
                 # Apply only the tracked diff over a production copy; preserve untracked config/data.
                 work = stage / "work"; work.mkdir()
                 new_src = work / "src"; shutil.copytree(cfg["host_src"], new_src, symlinks=True)
-                patch = self.runner(["/usr/bin/git", "-C", cfg["checkout"], "diff", "--binary", plan["current"], sha, "--", "src"],
-                                    check=True, capture_output=True, text=False, timeout=60, shell=False).stdout
-                self.runner(["/usr/bin/git", "apply", "--check"], input=patch, cwd=work, check=True, capture_output=True,
-                            text=False, timeout=60, shell=False)
-                self.runner(["/usr/bin/git", "apply"], input=patch, cwd=work, check=True, capture_output=True,
-                            text=False, timeout=60, shell=False)
+                patch = self._git(cfg, ["-C", cfg["checkout"], "diff", "--binary", plan["current"], sha, "--", "src"], check=True, capture_output=True, text=False, timeout=60).stdout
+                self._git(cfg, ["-C", str(work), "apply", "--check"], input=patch, check=True, capture_output=True, text=False, timeout=60)
+                self._git(cfg, ["-C", str(work), "apply"], input=patch, check=True, capture_output=True, text=False, timeout=60)
                 tests = cfg.get("test_commands", [])
                 for argv in tests:
                     result = self.runner([str(x) for x in argv], cwd=new_src, check=True, capture_output=True,
@@ -206,7 +226,7 @@ class OpsBroker:
                 if cfg.get("container_src"):
                     self._replace_files(new_src, Path(cfg["container_src"]))
                 self._verify_tree(host, cfg.get("container_src"))
-                Path(cfg["deployed_file"]).write_text(sha + "\n")
+                Path(cfg["deployed_file"]).write_text(f"{sha} {dt.datetime.now(dt.timezone.utc).isoformat()} (parche vía lc-mcp; operador {operator})\n")
                 (Path(cfg["backup_dir"]) / backup / "release.json").write_text(json.dumps({"sha": sha, "backup": backup}))
                 return {"status": "deployed", "previous_sha": plan["current"], "sha": sha, "backup_id": backup,
                         "rollback": "rollback(repo, backup_id)"}
@@ -221,18 +241,18 @@ class OpsBroker:
                 raise
             finally: shutil.rmtree(stage, ignore_errors=True)
 
-    def _deploy_docker(self, cfg: dict[str, Any], sha: str) -> dict[str, Any]:
+    def _deploy_docker(self, cfg: dict[str, Any], sha: str, operator: str = "broker") -> dict[str, Any]:
         """Patch only src onto a production copy; execute validation in Docker."""
         if not isinstance(sha, str) or not SHA_RE.fullmatch(sha): raise ValueError("SHA inválido")
         with self._deploy_lock(cfg):
             plan = self.op_deploy_plan({"repo": cfg["id"], "sha": sha})
             if not plan["on_branch"]: raise ValueError("SHA fuera de origin/main")
             current, checkout = plan["current"], cfg["checkout"]
-            changed = _run(["/usr/bin/git", "-C", checkout, "diff", "--name-only", current, sha, "--", "src"], self.runner).splitlines()
+            changed = self._git(cfg, ["-C", checkout, "diff", "--name-only", current, sha, "--", "src"], check=True, capture_output=True, text=True, timeout=30).stdout.splitlines()
             if not changed or any(not x.startswith("src/") or ".." in Path(x).parts for x in changed):
                 raise ValueError("lista de archivos inválida")
             container = self._container(cfg["container_id"]); cname = container["name"]
-            backup_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + current[:12]
+            backup_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + current[:12]
             backup = Path(cfg["backup_dir"]) / cfg["id"] / backup_id
             backup.mkdir(parents=True, mode=0o700)
             shutil.copytree(cfg["host_src"], backup / "host")
@@ -245,12 +265,12 @@ class OpsBroker:
             changed_started = False
             try:
                 src = stage / "src"; shutil.copytree(cfg["host_src"], src)
-                patch = self.runner(["/usr/bin/git", "-C", checkout, "diff", "--binary", current, sha, "--", "src"], check=True, capture_output=True, text=False, timeout=60, shell=False).stdout
+                patch = self._git(cfg, ["-C", checkout, "diff", "--binary", current, sha, "--", "src"], check=True, capture_output=True, text=False, timeout=60).stdout
                 for check in (True, False):
-                    self.runner(["/usr/bin/git", "apply"] + (["--check"] if check else []), input=patch, cwd=stage, check=True, capture_output=True, text=False, timeout=60, shell=False)
+                    self._git(cfg, ["-C", str(stage), "apply"] + (["--check"] if check else []), input=patch, check=True, capture_output=True, text=False, timeout=60)
                 # Materialize only allowlisted test files from the target commit.
                 for rel in cfg["test_commands"]:
-                    data = self.runner(["/usr/bin/git", "-C", checkout, "show", sha + ":" + rel], check=True, capture_output=True, text=False, timeout=30, shell=False).stdout
+                    data = self._git(cfg, ["-C", checkout, "show", sha + ":" + rel], check=True, capture_output=True, text=False, timeout=30).stdout
                     dest = stage / rel; dest.parent.mkdir(parents=True, exist_ok=True); dest.write_bytes(data)
                 self.runner([docker, "exec", cname, "mkdir", "-p", "/tmp/lc-deploy-" + backup_id], check=True, capture_output=True, text=True, timeout=30, shell=False)
                 self.runner([docker, "cp", str(stage) + "/.", cname + ":/tmp/lc-deploy-" + backup_id + "/"], check=True, capture_output=True, text=True, timeout=60, shell=False)
@@ -274,19 +294,30 @@ class OpsBroker:
                 hashes = self._docker_md5(cfg, cname, changed)
                 for rel in changed: self.runner([docker, "exec", cname, "node", "--check", "/app/" + rel], check=True, capture_output=True, text=True, timeout=30, shell=False)
                 self.runner([docker, "exec", cname, "node", "-e", "import('/app/src/run.js')"], check=True, capture_output=True, text=True, timeout=60, shell=False)
-                deployed = f"{sha} {dt.datetime.now(dt.timezone.utc).isoformat()} (parche vía lc-mcp; operador broker)\n"
+                if not isinstance(operator, str) or not re.fullmatch(r"[a-z0-9_-]{1,32}", operator): raise ValueError("operador inválido")
+                deployed = f"{sha} {dt.datetime.now(dt.timezone.utc).isoformat()} (parche vía lc-mcp; operador {operator})\n"
                 Path(cfg["deployed_file"]).write_text(deployed)
                 self.runner([docker, "exec", cname, "sh", "-c", "printf '%s\\n' \"$1\" > /app/DEPLOYED", "lc", deployed.strip()], check=True, capture_output=True, text=True, timeout=30, shell=False)
                 return {"status": "deployed", "previous_sha": current, "sha": sha, "files": changed, "backup_id": backup_id, "results": {"tests": "passed", "import": "passed", "node_check": "passed", "md5": hashes}}
             except Exception as exc:
                 if not changed_started: raise
                 for rel in changed:
-                    p = rel.removeprefix("src/")
-                    shutil.copy2(backup / "host" / p, Path(cfg["host_src"]) / p)
-                    self.runner([docker, "cp", str(backup / "container" / p), cname + ":/app/" + rel], check=True, capture_output=True, text=True, timeout=60, shell=False)
+                    p = rel.removeprefix("src/"); saved_host = backup / "host" / p; saved_ctr = backup / "container" / p
+                    host_target = Path(cfg["host_src"]) / p
+                    if saved_host.exists():
+                        host_target.parent.mkdir(parents=True, exist_ok=True); shutil.copy2(saved_host, host_target)
+                    else: host_target.unlink(missing_ok=True)
+                    if saved_ctr.exists():
+                        self.runner([docker, "cp", str(saved_ctr), cname + ":/app/" + rel], check=True, capture_output=True, text=True, timeout=60, shell=False)
+                    else:
+                        self.runner([docker, "exec", cname, "rm", "-f", "/app/" + rel], check=True, capture_output=True, text=True, timeout=30, shell=False)
                 Path(cfg["deployed_file"]).write_text(marker)
+                try:
+                    self.runner([docker, "exec", cname, "sh", "-c", "printf '%s\\n' \"$1\" > /app/DEPLOYED", "lc", marker.strip()],
+                                check=True, capture_output=True, text=True, timeout=30, shell=False)
+                except Exception: pass
                 verification = self._docker_md5(cfg, cname, changed)
-                return {"status": "rolled_back", "previous_sha": current, "sha": sha, "files": changed, "backup_id": backup_id, "rollback_automatico": True, "error": type(exc).__name__, "md5": verification}
+                return {"status": "rolled_back", "previous_sha": current, "sha": sha, "files": changed, "backup_id": backup_id, "rollback_automatico": True, "error": type(exc).__name__, "message": self._safe_error(exc), "md5": verification}
             finally: shutil.rmtree(stage, ignore_errors=True)
 
     def _docker_md5(self, cfg, cname, changed):
@@ -300,8 +331,8 @@ class OpsBroker:
                 if check.returncode: raise RuntimeError("md5 host/container distinto")
                 continue
             local = hashlib.md5(local_path.read_bytes()).hexdigest()
-            output = self.runner([cfg.get("docker_bin", "/usr/bin/docker"), "exec", cname, "md5sum", "/app/" + rel], check=True, capture_output=True, text=True, timeout=30, shell=False).stdout
-            remote = output.split()[0]
+            output = self.runner([cfg.get("docker_bin", "/usr/bin/docker"), "exec", cname, "md5sum", "/app/" + rel], check=True, capture_output=True, text=True, timeout=30, shell=False)
+            remote = output.stdout.split()[0]
             result[rel] = {"host": local, "container": remote, "match": local == remote}
             if local != remote: raise RuntimeError("md5 host/container distinto")
         return result
@@ -328,7 +359,9 @@ class OpsBroker:
         return {"md5_match": True, "files": h}
 
     def op_deploy_execute(self, args):
-        cfg = self._repo(args.get("repo")); return self._deploy(cfg, args.get("sha", ""))
+        operator = args.get("operator", "broker")
+        if not isinstance(operator, str) or not re.fullmatch(r"[a-z0-9_-]{1,32}", operator): raise ValueError("operador inválido")
+        cfg = self._repo(args.get("repo")); return self._deploy(cfg, args.get("sha", ""), operator)
 
     def op_deployment_verify(self, args):
         cfg = self._repo(args.get("repo", next(iter(self.config.get("repos", {})), "")))
@@ -352,19 +385,25 @@ class OpsBroker:
 
     def op_rollback_execute(self, args):
         cfg = self._repo(args.get("repo", next(iter(self.config.get("repos", {})), ""))); ident = args.get("backup_id", "")
-        if not re.fullmatch(r"(?:[0-9a-f]{12}-[0-9TZ]+|[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12})", ident): raise ValueError("backup id inválido")
+        if not re.fullmatch(r"(?:[0-9a-f]{12}-[0-9TZ]+|[0-9]{8}T[0-9]{6}(?:[0-9]{6})?Z-[0-9a-f]{12})", ident): raise ValueError("backup id inválido")
         root = Path(cfg["backup_dir"]) / cfg["id"] if cfg.get("docker_deploy") else Path(cfg["backup_dir"])
         src = root / ident
         if src.resolve().parent != root.resolve() or not (src / "host").is_dir(): raise ValueError("backup inexistente")
         if cfg.get("docker_deploy"):
             cname = self._container(cfg["container_id"])["name"]; docker = cfg.get("docker_bin", "/usr/bin/docker")
             host_root = Path(cfg["host_src"])
-            # Restore every backed up host file atomically and sync each one to /app.
-            for saved in (src / "host").rglob("*"):
-                if saved.is_file():
-                    rel = saved.relative_to(src / "host"); dst = host_root / rel; dst.parent.mkdir(parents=True, exist_ok=True)
-                    temp = dst.with_name(dst.name + ".lc-rollback-" + ident); shutil.copy2(saved, temp); os.replace(temp, dst)
-                    self.runner([docker, "cp", str(src / "container" / rel), cname + ":/app/src/" + rel.as_posix()], check=True, capture_output=True, text=True, timeout=60, shell=False)
+            # Mirror the backup trees so new files disappear and deleted files return.
+            current_files = {p.relative_to(host_root) for p in host_root.rglob("*") if p.is_file()}
+            backup_files = {p.relative_to(src / "container") for p in (src / "container").rglob("*") if p.is_file()} if (src / "container").exists() else set()
+            if (src / "container").is_dir():
+                live = self.config["repos"][args.get("repo", next(iter(self.config.get("repos", {})), ""))].get("container_src")
+                if live: self._replace_files(src / "container", live)
+            self._replace_files(src / "host", host_root)
+            # Container operations are per file, with paths derived only from the fixed backup and host trees.
+            for rel in sorted(backup_files | current_files):
+                saved = src / "container" / rel
+                if saved.exists(): self.runner([docker, "cp", str(saved), cname + ":/app/src/" + rel.as_posix()], check=True, capture_output=True, text=True, timeout=60, shell=False)
+                else: self.runner([docker, "exec", cname, "rm", "-f", "/app/src/" + rel.as_posix()], check=True, capture_output=True, text=True, timeout=30, shell=False)
             marker = (src / "DEPLOYED").read_text(); Path(cfg["deployed_file"]).write_text(marker)
             self.runner([docker, "exec", cname, "sh", "-c", "printf '%s\\n' \"$1\" > /app/DEPLOYED", "lc", marker.strip()], check=True, capture_output=True, text=True, timeout=30, shell=False)
             return {"status": "restored", "backup_id": ident, "rollback_automatico": False}
@@ -373,6 +412,42 @@ class OpsBroker:
                 dst = Path(cfg[key]); self._replace_files(src / label, dst)
         Path(cfg["deployed_file"]).write_text((src / "DEPLOYED").read_text())
         return {"status": "restored", "backup_id": ident}
+
+    def op_applications_tail(self, args):
+        limit = args.get("limit")
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100: raise ValueError("límite inválido")
+        path = Path(self.config.get("applications_file", ""))
+        if not path.is_file(): raise ValueError("archivo de postulaciones no disponible")
+        rows = []
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            for line in __import__("collections").deque(stream, maxlen=limit):
+                try: row = json.loads(line)
+                except (ValueError, TypeError): continue
+                if not isinstance(row, dict): continue
+                safe = {k: row.get(k, "") for k in ("at", "portal", "title", "company", "location", "status", "detail")}
+                safe["detail"] = redact(str(safe["detail"]))[:200]
+                for key in ("title", "company", "location", "portal", "status", "at"):
+                    safe[key] = redact(str(safe[key]))[:200]
+                rows.append(safe)
+        return rows
+
+    def op_applications_stats(self, args):
+        now = dt.datetime.now(dt.timezone.utc); since = now.date() - dt.timedelta(days=13)
+        path = Path(self.config.get("applications_file", ""))
+        if not path.is_file(): raise ValueError("archivo de postulaciones no disponible")
+        statuses, days = {}, {}
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                try: row = json.loads(line)
+                except ValueError: continue
+                if not isinstance(row, dict): continue
+                try: day = dt.datetime.fromisoformat(str(row.get("at", "")).replace("Z", "+00:00")).date()
+                except ValueError: continue
+                if since <= day <= now.date():
+                    status = str(row.get("status", "unknown"))[:64]
+                    statuses[status] = statuses.get(status, 0) + 1
+                    key = day.isoformat(); days[key] = days.get(key, 0) + 1
+        return {"by_status": statuses, "by_day": dict(sorted(days.items()))}
 
     def op_service_restart_execute(self, args):
         target = args.get("target")
@@ -394,7 +469,7 @@ def serve_one(sock: socket.socket, broker: OpsBroker) -> None:
         if set(msg) != {"op", "args"}: raise ValueError("mensaje inválido")
         answer = broker.call(msg["op"], msg["args"])
         result = {"ok": True, "result": answer}
-    except Exception as exc: result = {"ok": False, "error": type(exc).__name__}
+    except Exception as exc: result = {"ok": False, "error": type(exc).__name__, "message": broker._safe_error(exc)}
     sock.sendall((json.dumps(result, ensure_ascii=False)[:65536] + "\n").encode())
 
 
@@ -407,7 +482,7 @@ def serve_stdio(broker: OpsBroker) -> int:
         if not isinstance(msg, dict) or set(msg) != {"op", "args"}: raise ValueError("mensaje inválido")
         answer = broker.call(msg["op"], msg["args"])
         result = {"ok": True, "result": answer}
-    except Exception as exc: result = {"ok": False, "error": type(exc).__name__}
+    except Exception as exc: result = {"ok": False, "error": type(exc).__name__, "message": broker._safe_error(exc)}
     sys.stdout.write(json.dumps(result, ensure_ascii=False)[:65536] + "\n"); sys.stdout.flush()
     return 0
 

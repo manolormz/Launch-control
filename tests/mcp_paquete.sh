@@ -8,6 +8,16 @@ bash -n "$ROOT/deploy/mcp_reversa.sh"
 bash -n "$ROOT/deploy/mcp_verificar.sh"
 sh "$ROOT/deploy/mcp_instalar.sh" --dry-run >"$TMP/dry"
 grep -q 'Dry run exacto' "$TMP/dry"
+mkdir -p "$TMP/prefix/bin" "$TMP/prefix/mcp"
+printf 'sentinel\n' >"$TMP/prefix/bin/lc-missions"
+printf 'old module\n' >"$TMP/prefix/mcp/stale.py"
+LC_MCP_PACKAGE_TEST=1 LC_MCP_PREFIX="$TMP/prefix" sh "$ROOT/deploy/mcp_instalar.sh" --dry-run
+test ! -e "$TMP/prefix/.git"
+test ! -e "$TMP/prefix/mcp/stale.py"
+test -f "$TMP/prefix/mcp/main.py"
+test ! -e "$TMP/prefix/mcp/test_server.py"
+test "$(cat "$TMP/prefix/bin/lc-missions")" = sentinel
+test -x "$TMP/prefix/bin/lc-ops-broker"
 cat >"$TMP/Caddyfile" <<'CADDY'
 {
     default_sni 203.0.113.10

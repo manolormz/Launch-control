@@ -6,15 +6,16 @@ try:
 except ImportError:
     from oauth import Client, Grant
 class PostgresOAuthStore:
-    def __init__(self,store_url=None,executor=None,timeout=5):
+    def __init__(self,store_url=None,executor=None,timeout=5,psql=None):
         self.store_url=store_url or os.environ.get('STORE_URL')
         if not self.store_url:raise ValueError('STORE_URL requerido')
+        self.psql=psql or os.environ.get('LC_MCP_PSQL_BIN','/usr/bin/psql')
         self.executor=executor or self._execute;self.timeout=timeout
     def _execute(self,argv,variables,timeout):
-        sql=argv[-1];psql_argv=argv[:-2]+['--file','-']
+        sql=argv[-1];psql_argv=[self.psql]+argv[1:-2]+['--file','-']
         return subprocess.run(psql_argv,env={**os.environ,'PGOPTIONS':'-c statement_timeout=4000'},input=sql,text=True,capture_output=True,timeout=timeout,check=True,shell=False).stdout
     def _q(self,sql,**v):
-        argv=['/usr/bin/psql','--no-psqlrc','--quiet','--tuples-only','--no-align']+sum((['--set',f'{k}={x}'] for k,x in v.items()),[])+['--dbname',self.store_url,'--command',sql]
+        argv=[self.psql,'--no-psqlrc','--quiet','--tuples-only','--no-align']+sum((['--set',f'{k}={x}'] for k,x in v.items()),[])+['--dbname',self.store_url,'--command',sql]
         try:return self.executor(argv,v,self.timeout).strip()
         except Exception:raise RuntimeError('oauth_store_error') from None
     @property

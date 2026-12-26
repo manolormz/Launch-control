@@ -98,7 +98,10 @@ class UnixBrokerClient:
                 if not chunk: break
                 response += chunk
         data = json.loads(response.split(b"\n", 1)[0])
-        if not data.get("ok"): raise RuntimeError("broker rechazó operación: " + str(data.get("error", "error")))
+        if not data.get("ok"):
+            message = data.get("message", "falló la operación")
+            if not isinstance(message, str) or len(message) > 160: message = "falló la operación"
+            raise RuntimeError("broker rechazó operación: " + message)
         return data["result"]
 
 
@@ -112,7 +115,9 @@ class OpsApplication:
         project = args.get("repo", "postulador-mx")
         if not self.grants.allowed(operator, project, permission): raise PermissionError("permiso denegado")
         if name in ("deploy_commit", "rollback", "service_restart"):
-            result = self.broker.call(name, args)
+            if not isinstance(operator, str) or not re.fullmatch(r"[a-z0-9_-]{1,32}", operator):
+                raise PermissionError("operador inválido")
+            result = self.broker.call(name, {**args, "operator": operator})
             if hasattr(self.grants, "alert"):
                 self.grants.alert(operator, name, project, result)
             return result
@@ -134,7 +139,13 @@ class OpsApplication:
 
 def register_tools(application_class: type, tools: list[dict[str, Any]]) -> None:
     """One-line server registration hook; dispatch remains permission checked and audited."""
-    tools.extend(PUBLIC_TOOLS)
+    seen = {t["name"] for t in tools}
+    for spec in PUBLIC_TOOLS:
+        if spec["name"] not in seen:
+            tools.append({**spec, "_permission": TOOL_PERMISSIONS[spec["name"]]}); seen.add(spec["name"])
+    module = __import__(application_class.__module__, fromlist=["*"])
+    module.PUBLIC = [{k: v for k, v in t.items() if not k.startswith("_")} for t in tools]
+    module.CORE = {t["name"]: t["_permission"] for t in tools}
     original = application_class.dispatch
     def dispatch(self, operator, method, params):
         if method != "tools/call" or not isinstance(params, dict) or params.get("name") not in TOOL_PERMISSIONS:
@@ -143,7 +154,7 @@ def register_tools(application_class: type, tools: list[dict[str, Any]]) -> None
         try:
             ops_app = getattr(self, "ops_application", None)
             if ops_app is None:
-                ops_app = OpsApplication(UnixBrokerClient(), PsqlApprovalAdapter(), self.store)
+                ops_app = OpsApplication(getattr(self, "broker", None) or UnixBrokerClient(), PsqlApprovalAdapter(), self.store)
                 self.ops_application = ops_app
             result = ops_app.dispatch(operator, name, args)
             project = args.get("repo", "postulador-mx") if isinstance(args, dict) else "postulador-mx"

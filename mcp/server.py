@@ -154,6 +154,7 @@ def make_handler(app,oauth=None,allow_static=False,clock=None,body_limit=65536):
      if path=='/register': self._json(201,oauth.register(body))
      elif path=='/token': self._json(200,oauth.token(body))
      else:
+      if not oauth.verify_csrf_cookie(self.headers.get('Cookie',''),body.get('csrf','')): raise ValueError('invalid_request')
       dest=oauth.authorize_post(body.get('csrf',''),body.get('operator_token','')); self.send_response(303); self.send_header('Location',dest); self.end_headers()
     except ValueError as exc: self._json(400,{'error':str(exc) if str(exc) in ('invalid_grant','invalid_client_metadata','invalid_redirect_uri','registration_limit','temporarily_unavailable','unsupported_grant_type','invalid_request','access_denied') else 'invalid_request'})
     return
@@ -203,13 +204,13 @@ def make_handler(app,oauth=None,allow_static=False,clock=None,body_limit=65536):
   def do_GET(self):
    path=self._local()
    if path=='/healthz':self._json(200,{'ok':True});return
-   if oauth and path=='/.well-known/oauth-protected-resource':self._json(200,oauth.resource_metadata);return
-   if oauth and path=='/.well-known/oauth-authorization-server':self._json(200,oauth.server_metadata);return
+   if oauth and path in ('/.well-known/oauth-protected-resource','/.well-known/oauth-protected-resource/lc-mcp'):self._json(200,oauth.resource_metadata);return
+   if oauth and path in ('/.well-known/oauth-authorization-server','/.well-known/oauth-authorization-server/lc-mcp'):self._json(200,oauth.server_metadata);return
    if oauth and path=='/authorize':
     try:
      params={k:v[0] for k,v in parse_qs(urlparse(self.path).query).items()}; csrf=oauth.begin(params,self.client_address[0])
      body=('<!doctype html><meta charset=utf-8><title>Launch Control MCP</title><h1>Autorizar Launch Control MCP</h1><p>Servidor MCP remoto de Launch Control.</p><form method="post" action="'+oauth.prefix+'/authorize"><input type="hidden" name="csrf" value="'+escape(csrf,quote=True)+'"><label>Token personal <input type="password" name="operator_token" required autocomplete="off"></label><button>Autorizar</button></form>').encode()
-     self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(body)));self._security();self.end_headers();self.wfile.write(body)
+     self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(body)));self.send_header('Set-Cookie',oauth.csrf_cookie_header(csrf));self._security();self.end_headers();self.wfile.write(body)
     except ValueError:self.send_response(400);self.end_headers()
     return
    if path=='/mcp':self.send_response(405);self.send_header('Allow','POST');self.end_headers();return
