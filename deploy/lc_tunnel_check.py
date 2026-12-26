@@ -89,12 +89,17 @@ def diagnose(port):
     }
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--health-port", type=int, default=8080)
-    args = parser.parse_args()
+    parser.add_argument("--health-port", type=int, default=8766, help="Salud de lc-tunnel en Atalaya (por defecto %(default)s)")
+    args = parser.parse_args(argv)
     if not 1 <= args.health_port <= 65535:
         parser.error("Puerto inválido")
+    return args
+
+
+if __name__ == "__main__":
+    args = parse_args()
     try:
         result = diagnose(args.health_port)
     except (OSError, subprocess.SubprocessError):

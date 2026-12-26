@@ -9,6 +9,10 @@ import lc_tunnel_check as check
 
 
 class TunnelTests(unittest.TestCase):
+    def test_atalaya_health_port(self):
+        self.assertEqual(check.parse_args([]).health_port, 8766)
+        self.assertEqual(check.parse_args(["--health-port", "8080"]).health_port, 8080)
+
     def test_control(self):
         now = datetime.now(timezone.utc)
         for minutes, status, ok in [(0, "ok", True), (6, "ok", False), (0, "unknown", False)]:
@@ -46,7 +50,7 @@ class TunnelTests(unittest.TestCase):
         with patch.object(check, "get", return_value={"ready": True, "data": "canary"}), \
              patch.object(check, "key_status", return_value="vacio"), \
              patch.object(check.subprocess, "run", return_value=Mock(returncode=0)):
-            result = check.diagnose(8080)
+            result = check.diagnose(8766)
             self.assertFalse(result["control_plane_ok_ultimos_5_min"])
             self.assertFalse(result["oauth_local_coherente"])
             self.assertNotIn("canary", str(result))
