@@ -23,6 +23,7 @@ OPS = {"server_status", "containers_status", "container_logs", "deploy_plan", "d
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 REDACT = [
     (re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic)\s+)[^\s,;]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(authorization\s*:\s*)[^\r\n]+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)(https?://)[^/@\s:]+:[^/@\s]+@"), r"\1[REDACTED]@"),
     (re.compile(r"(?i)\b(password|passwd|token|secret|api[_-]?key)\b([\s=:]+)[^\s,;]+"), r"\1\2[REDACTED]"),
     (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|eyJ[A-Za-z0-9_-]{12,})\b"), "[REDACTED]"),
@@ -32,7 +33,13 @@ REDACT = [
 
 def redact(text: str) -> str:
     for pattern, replacement in REDACT: text = pattern.sub(replacement, text)
+    text = re.sub(r"\bgithub_pat_[A-Za-z0-9_]{8,}\b", "[REDACTED]", text)
+    text = re.sub(r"(?<!\d)\d{13,19}(?!\d)", "[REDACTED]", text)
     return text
+
+
+def load_config(path: str = "/etc/launch-control/lc-ops.json") -> dict[str, Any]:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
 def _run(argv: list[str], runner: Callable[..., Any], timeout: int = 30) -> str:
@@ -117,9 +124,14 @@ class OpsBroker:
             raise
 
     def op_server_status(self, args):
+        services = {}
+        for unit in self.config.get("services", {}):
+            active = self.runner(["/usr/bin/systemctl", "is-active", unit], check=False, capture_output=True, text=True, timeout=10, shell=False)
+            enabled = self.runner(["/usr/bin/systemctl", "is-enabled", unit], check=False, capture_output=True, text=True, timeout=10, shell=False)
+            services[unit] = {"active": (active.stdout or "").strip(), "enabled": (enabled.stdout or "").strip()}
         return {"load": os.getloadavg(), "memory": _run(["/usr/bin/free", "-b"], self.runner),
                 "disks": _run(["/usr/bin/df", "-P"], self.runner),
-                "uptime": _run(["/usr/bin/uptime", "-p"], self.runner), "services": self.config.get("services", {})}
+                "uptime": _run(["/usr/bin/uptime", "-p"], self.runner), "services": services}
 
     def op_containers_status(self, args):
         out = []
@@ -159,6 +171,8 @@ class OpsBroker:
         return ident
 
     def _deploy(self, cfg: dict[str, Any], sha: str) -> dict[str, Any]:
+        if cfg.get("docker_deploy"):
+            return self._deploy_docker(cfg, sha)
         if not SHA_RE.fullmatch(sha): raise ValueError("SHA inválido")
         with self._deploy_lock(cfg):
             plan = self.op_deploy_plan({"repo": cfg["id"], "sha": sha})
@@ -207,6 +221,91 @@ class OpsBroker:
                 raise
             finally: shutil.rmtree(stage, ignore_errors=True)
 
+    def _deploy_docker(self, cfg: dict[str, Any], sha: str) -> dict[str, Any]:
+        """Patch only src onto a production copy; execute validation in Docker."""
+        if not isinstance(sha, str) or not SHA_RE.fullmatch(sha): raise ValueError("SHA inválido")
+        with self._deploy_lock(cfg):
+            plan = self.op_deploy_plan({"repo": cfg["id"], "sha": sha})
+            if not plan["on_branch"]: raise ValueError("SHA fuera de origin/main")
+            current, checkout = plan["current"], cfg["checkout"]
+            changed = _run(["/usr/bin/git", "-C", checkout, "diff", "--name-only", current, sha, "--", "src"], self.runner).splitlines()
+            if not changed or any(not x.startswith("src/") or ".." in Path(x).parts for x in changed):
+                raise ValueError("lista de archivos inválida")
+            container = self._container(cfg["container_id"]); cname = container["name"]
+            backup_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + current[:12]
+            backup = Path(cfg["backup_dir"]) / cfg["id"] / backup_id
+            backup.mkdir(parents=True, mode=0o700)
+            shutil.copytree(cfg["host_src"], backup / "host")
+            marker = Path(cfg["deployed_file"]).read_text()
+            (backup / "DEPLOYED").write_text(marker)
+            docker = cfg.get("docker_bin", "/usr/bin/docker")
+            self.runner([docker, "exec", cname, "cp", "-a", "/app/src", "/app/src.bak-" + backup_id], check=True, capture_output=True, text=True, timeout=30, shell=False)
+            self.runner([docker, "cp", cname + ":/app/src.bak-" + backup_id, str(backup / "container")], check=True, capture_output=True, text=True, timeout=60, shell=False)
+            stage = Path(tempfile.mkdtemp(prefix="lc-deploy-" + backup_id + "-", dir=cfg["state_dir"]))
+            changed_started = False
+            try:
+                src = stage / "src"; shutil.copytree(cfg["host_src"], src)
+                patch = self.runner(["/usr/bin/git", "-C", checkout, "diff", "--binary", current, sha, "--", "src"], check=True, capture_output=True, text=False, timeout=60, shell=False).stdout
+                for check in (True, False):
+                    self.runner(["/usr/bin/git", "apply"] + (["--check"] if check else []), input=patch, cwd=stage, check=True, capture_output=True, text=False, timeout=60, shell=False)
+                # Materialize only allowlisted test files from the target commit.
+                for rel in cfg["test_commands"]:
+                    data = self.runner(["/usr/bin/git", "-C", checkout, "show", sha + ":" + rel], check=True, capture_output=True, text=False, timeout=30, shell=False).stdout
+                    dest = stage / rel; dest.parent.mkdir(parents=True, exist_ok=True); dest.write_bytes(data)
+                self.runner([docker, "exec", cname, "mkdir", "-p", "/tmp/lc-deploy-" + backup_id], check=True, capture_output=True, text=True, timeout=30, shell=False)
+                self.runner([docker, "cp", str(stage) + "/.", cname + ":/tmp/lc-deploy-" + backup_id + "/"], check=True, capture_output=True, text=True, timeout=60, shell=False)
+                tempapp = "/tmp/lc-deploy-" + backup_id
+                self.runner([docker, "exec", cname, "ln", "-s", "/app/node_modules", tempapp + "/node_modules"], check=True, capture_output=True, text=True, timeout=30, shell=False)
+                self.runner([docker, "exec", cname, "node", "--test", *[tempapp + "/" + t for t in cfg["test_commands"]]], check=True, capture_output=True, text=True, timeout=300, shell=False)
+                self.runner([docker, "exec", cname, "node", "-e", "import('file://" + tempapp + "/src/run.js')"], check=True, capture_output=True, text=True, timeout=60, shell=False)
+                for rel in changed:
+                    self.runner([docker, "exec", cname, "node", "--check", tempapp + "/" + rel], check=True, capture_output=True, text=True, timeout=30, shell=False)
+                changed_started = True
+                for rel in changed:
+                    hostpath = Path(cfg["host_src"]) / rel.removeprefix("src/"); source = src / rel.removeprefix("src/")
+                    if source.exists():
+                        hostpath.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = hostpath.with_name(hostpath.name + ".lc-incoming-" + backup_id)
+                        shutil.copy2(source, tmp); os.replace(tmp, hostpath)
+                        self.runner([docker, "cp", str(source), cname + ":/app/" + rel], check=True, capture_output=True, text=True, timeout=60, shell=False)
+                    else:
+                        hostpath.unlink(missing_ok=True)
+                        self.runner([docker, "exec", cname, "rm", "-f", "/app/" + rel], check=True, capture_output=True, text=True, timeout=30, shell=False)
+                hashes = self._docker_md5(cfg, cname, changed)
+                for rel in changed: self.runner([docker, "exec", cname, "node", "--check", "/app/" + rel], check=True, capture_output=True, text=True, timeout=30, shell=False)
+                self.runner([docker, "exec", cname, "node", "-e", "import('/app/src/run.js')"], check=True, capture_output=True, text=True, timeout=60, shell=False)
+                deployed = f"{sha} {dt.datetime.now(dt.timezone.utc).isoformat()} (parche vía lc-mcp; operador broker)\n"
+                Path(cfg["deployed_file"]).write_text(deployed)
+                self.runner([docker, "exec", cname, "sh", "-c", "printf '%s\\n' \"$1\" > /app/DEPLOYED", "lc", deployed.strip()], check=True, capture_output=True, text=True, timeout=30, shell=False)
+                return {"status": "deployed", "previous_sha": current, "sha": sha, "files": changed, "backup_id": backup_id, "results": {"tests": "passed", "import": "passed", "node_check": "passed", "md5": hashes}}
+            except Exception as exc:
+                if not changed_started: raise
+                for rel in changed:
+                    p = rel.removeprefix("src/")
+                    shutil.copy2(backup / "host" / p, Path(cfg["host_src"]) / p)
+                    self.runner([docker, "cp", str(backup / "container" / p), cname + ":/app/" + rel], check=True, capture_output=True, text=True, timeout=60, shell=False)
+                Path(cfg["deployed_file"]).write_text(marker)
+                verification = self._docker_md5(cfg, cname, changed)
+                return {"status": "rolled_back", "previous_sha": current, "sha": sha, "files": changed, "backup_id": backup_id, "rollback_automatico": True, "error": type(exc).__name__, "md5": verification}
+            finally: shutil.rmtree(stage, ignore_errors=True)
+
+    def _docker_md5(self, cfg, cname, changed):
+        result = {}
+        for rel in changed:
+            p = rel.removeprefix("src/")
+            local_path = Path(cfg["host_src"]) / p
+            if not local_path.exists():
+                check = self.runner([cfg.get("docker_bin", "/usr/bin/docker"), "exec", cname, "test", "!", "-e", "/app/" + rel], check=False, capture_output=True, text=True, timeout=30, shell=False)
+                result[rel] = {"host": None, "container": None, "match": check.returncode == 0}
+                if check.returncode: raise RuntimeError("md5 host/container distinto")
+                continue
+            local = hashlib.md5(local_path.read_bytes()).hexdigest()
+            output = self.runner([cfg.get("docker_bin", "/usr/bin/docker"), "exec", cname, "md5sum", "/app/" + rel], check=True, capture_output=True, text=True, timeout=30, shell=False).stdout
+            remote = output.split()[0]
+            result[rel] = {"host": local, "container": remote, "match": local == remote}
+            if local != remote: raise RuntimeError("md5 host/container distinto")
+        return result
+
     @staticmethod
     def _replace_files(source: str | Path, destination: str | Path) -> None:
         source, destination = Path(source), Path(destination)
@@ -234,17 +333,41 @@ class OpsBroker:
     def op_deployment_verify(self, args):
         cfg = self._repo(args.get("repo", next(iter(self.config.get("repos", {})), "")))
         sha = Path(cfg["deployed_file"]).read_text().split()[0]
+        if cfg.get("docker_deploy"):
+            cname = self._container(cfg["container_id"])["name"]
+            host = self._md5_files(cfg["host_src"])
+            remote = self.runner([cfg.get("docker_bin", "/usr/bin/docker"), "exec", cname, "sh", "-c", "cd /app/src && find . -type f -print0 | sort -z | xargs -0 md5sum"], check=True, capture_output=True, text=True, timeout=30, shell=False).stdout
+            remote_map = {}
+            for line in remote.splitlines():
+                digest, name = line.split(None, 1); remote_map[name.removeprefix("./")] = digest
+            matches = {name: host.get(name) == digest for name, digest in remote_map.items()}
+            imported = self.runner([cfg.get("docker_bin", "/usr/bin/docker"), "exec", cname, "node", "-e", "import('/app/src/run.js')"], check=False, capture_output=True, text=True, timeout=60, shell=False)
+            return {"sha": sha, "files": matches, "md5_match": bool(matches) and all(matches.values()), "import": imported.returncode == 0}
         result = self._verify_tree(cfg["host_src"], cfg.get("container_src")); return {"sha": sha, **result, "import": "not_configured"}
 
     def op_backups_list(self, args):
         cfg = self._repo(args.get("repo", next(iter(self.config.get("repos", {})), "")))
-        return {"backups": sorted(p.name for p in Path(cfg["backup_dir"]).iterdir() if p.is_dir())}
+        root = Path(cfg["backup_dir"]) / cfg["id"] if cfg.get("docker_deploy") else Path(cfg["backup_dir"])
+        return {"backups": sorted(p.name for p in root.iterdir() if p.is_dir()) if root.exists() else []}
 
     def op_rollback_execute(self, args):
         cfg = self._repo(args.get("repo", next(iter(self.config.get("repos", {})), ""))); ident = args.get("backup_id", "")
-        if not re.fullmatch(r"[0-9a-f]{12}-[0-9TZ]+", ident): raise ValueError("backup id inválido")
-        src = Path(cfg["backup_dir"]) / ident
-        if src.resolve().parent != Path(cfg["backup_dir"]).resolve() or not (src / "host").is_dir(): raise ValueError("backup inexistente")
+        if not re.fullmatch(r"(?:[0-9a-f]{12}-[0-9TZ]+|[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12})", ident): raise ValueError("backup id inválido")
+        root = Path(cfg["backup_dir"]) / cfg["id"] if cfg.get("docker_deploy") else Path(cfg["backup_dir"])
+        src = root / ident
+        if src.resolve().parent != root.resolve() or not (src / "host").is_dir(): raise ValueError("backup inexistente")
+        if cfg.get("docker_deploy"):
+            cname = self._container(cfg["container_id"])["name"]; docker = cfg.get("docker_bin", "/usr/bin/docker")
+            host_root = Path(cfg["host_src"])
+            # Restore every backed up host file atomically and sync each one to /app.
+            for saved in (src / "host").rglob("*"):
+                if saved.is_file():
+                    rel = saved.relative_to(src / "host"); dst = host_root / rel; dst.parent.mkdir(parents=True, exist_ok=True)
+                    temp = dst.with_name(dst.name + ".lc-rollback-" + ident); shutil.copy2(saved, temp); os.replace(temp, dst)
+                    self.runner([docker, "cp", str(src / "container" / rel), cname + ":/app/src/" + rel.as_posix()], check=True, capture_output=True, text=True, timeout=60, shell=False)
+            marker = (src / "DEPLOYED").read_text(); Path(cfg["deployed_file"]).write_text(marker)
+            self.runner([docker, "exec", cname, "sh", "-c", "printf '%s\\n' \"$1\" > /app/DEPLOYED", "lc", marker.strip()], check=True, capture_output=True, text=True, timeout=30, shell=False)
+            return {"status": "restored", "backup_id": ident, "rollback_automatico": False}
         for label, key in (("host", "host_src"), ("container", "container_src")):
             if cfg.get(key) and (src / label).exists():
                 dst = Path(cfg[key]); self._replace_files(src / label, dst)

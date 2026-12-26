@@ -40,13 +40,13 @@ socket Docker y limitar rutas reales. Una alternativa es una identidad dedicada 
 siendo equivalente a root. No se debe instalar la unidad hasta cerrar la validación del broker descrita abajo.
 
 La unidad incluida restringe capacidades de Linux, pero acceso Docker y escrituras de reemplazo deben
-probarse con la configuración del host antes de instalar. Para producción, `container_src` no debe ser un
-directorio simulado: se requiere adaptador de staging explícito con `docker cp` a ruta temporal, ejecución
-de `node --test` de suites allowlisted e importación, y reemplazo de archivos uno por uno. Se debe conservar
-configuración de producción fuera del árbol versionado. Este scaffold no contiene una ejecución real de
-Docker ni conexión PostgreSQL de aprobación.
+probarse con la configuración del host antes de instalar. El despliegue de `postulador-mx` trabaja sobre
+una copia de `/opt/postulador-mx/src`, aplica únicamente `git diff <DEPLOYED> <sha> -- src`, y aborta
+si `git apply --check` falla. Nunca copia el árbol del repositorio. La configuración fija el contenedor
+`postulador-mx-postulador-1`, las dos suites permitidas y la rama `origin/main`.
 
-El despliegue objetivo requerido es: respaldar host y contenedor con SHA/fecha; staging desde commit;
-pruebas en contenedor temporal; sustitución atómica; verificación de hashes, `node --check`, importación;
-actualizar DEPLOYED y release; rollback automático al respaldo si falla tras empezar la sustitución. Los
-tests locales usan directorios temporales como host/contenedor; no ejercitan ni alteran producción.
+El flujo respaldará `/opt/postulador-mx/src` y `/app/src`, montará el staging en `/tmp/lc-deploy-<id>`,
+ejecutará `node --test`, importación y `node --check` antes de cambiar producción, y transferirá solo
+archivos modificados. Los fallos durante la sustitución activan restauración desde ambos respaldos y
+verificación MD5. Las salidas externas se limitan y censuran. La prueba local con Git y `docker` falso
+valida la traducción a directorios temporales; no acredita el daemon ni el contenedor de producción.
