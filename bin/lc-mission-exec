@@ -174,7 +174,7 @@ def main(argv):
       '--property=StateDirectoryMode=0700', '--property=WorkingDirectory=/var/lib/lc-mission-run/' + ident,
       '--property=NoNewPrivileges=yes', '--property=ProtectSystem=strict', '--property=ProtectHome=yes',
       '--property=PrivateTmp=yes', '--property=PrivateDevices=yes', '--property=SupplementaryGroups=',
-      '--property=InaccessiblePaths=/etc/launch-control /home/atalaya /opt/postulador-mx /var/run/docker.sock -/run/containerd -/run/docker -/run/dbus/system_bus_socket /run/lc-mission-broker.sock',
+      '--property=InaccessiblePaths=/etc/launch-control /home/atalaya /opt /mnt -/srv /var/run/docker.sock -/run/containerd -/run/docker -/run/dbus/system_bus_socket /run/lc-mission-broker.sock',
       '--property=ProtectProc=invisible', '--property=ProcSubset=pid',
       '--property=LoadCredential=auth.json:' + str(AUTH),
       '--property=MemoryMax=2G', '--property=CPUQuota=200%', '--property=TasksMax=128',

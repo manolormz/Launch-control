@@ -63,7 +63,7 @@ def check_environment(env=None):
 def isolation_failure(paths=None, other_state='/var/lib/private/lc-mission-run', network='offline',
                       env=None, uid=None, status_text=None, connector=None):
     checks = [check_uid(uid), check_groups(status_text), check_nnp(status_text),
-              check_hidden(paths or ('/etc/launch-control', '/home/atalaya', '/opt/postulador-mx', '/var/run/docker.sock')),
+              check_hidden(paths or ('/etc/launch-control', '/home/atalaya', '/opt/postulador-mx', '/opt/launch-control', '/mnt', '/var/run/docker.sock')),
               check_other_state(other_state), check_offline(network, connector), check_environment(env)]
     return next((reason for reason in checks if reason), None)
 
