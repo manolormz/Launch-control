@@ -131,5 +131,21 @@ class OpsTests(unittest.TestCase):
         broker = OpsBroker(cfg, runner, approval_lookup=lambda _: None)
         self.assertTrue(broker.lock.acquire(blocking=False)); self.assertFalse(broker.lock.acquire(blocking=False)); broker.lock.release()
 
+    def test_failure_after_host_substitution_restores_all_targets(self):
+        tmp, cfg, runner, old, new, host, container, deployed = self._fixture(); self.addCleanup(tmp.cleanup)
+        class FailAfterHost(OpsBroker):
+            failed = False
+            def _replace_files(self, source, destination):
+                OpsBroker._replace_files(source, destination)
+                if Path(destination) == host and not self.failed and (Path(source) / "run.js").read_text().endswith("2;\n"):
+                    self.failed = True
+                    raise OSError("injected after host substitution")
+        broker = FailAfterHost(cfg, runner)
+        result = broker.call("deploy_commit", {"repo": "postulador-mx", "sha": new})
+        self.assertEqual(result["status"], "rolled_back")
+        self.assertEqual((host / "run.js").read_text(), "export const version = 1;\n")
+        self.assertEqual((container / "run.js").read_text(), "export const version = 1;\n")
+        self.assertEqual(deployed.read_text().strip(), old)
+
 
 if __name__ == "__main__": unittest.main()

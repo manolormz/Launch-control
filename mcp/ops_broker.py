@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import logging
@@ -13,6 +14,7 @@ import sys
 import subprocess
 import tempfile
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
@@ -47,6 +49,17 @@ class OpsBroker:
         self.approval_lookup = approval_lookup
         self.lock = threading.Lock()
         self.used: set[str] = set()
+
+    @contextmanager
+    def _deploy_lock(self, cfg):
+        # Accept=yes starts a fresh process for every connection, so a thread lock
+        # cannot serialize deployments. Keep one flock file in the state directory.
+        root = Path(cfg.get("state_dir", cfg.get("stage_dir", "/var/lib/lc-ops")))
+        root.mkdir(parents=True, exist_ok=True)
+        with (root / "deploy.lock").open("a+") as lockfile:
+            fcntl.flock(lockfile.fileno(), fcntl.LOCK_EX)
+            try: yield
+            finally: fcntl.flock(lockfile.fileno(), fcntl.LOCK_UN)
 
     @staticmethod
     def _valid_approval(a: dict[str, Any]) -> bool:
@@ -147,7 +160,7 @@ class OpsBroker:
 
     def _deploy(self, cfg: dict[str, Any], sha: str) -> dict[str, Any]:
         if not SHA_RE.fullmatch(sha): raise ValueError("SHA inválido")
-        with self.lock:
+        with self._deploy_lock(cfg):
             plan = self.op_deploy_plan({"repo": cfg["id"], "sha": sha})
             if not plan["on_branch"] or not plan["patch_clean"]: raise ValueError("destino fuera de rama o parche inválido")
             backup = self._backup(cfg, sha)
@@ -174,7 +187,8 @@ class OpsBroker:
                     shutil.copytree(new_src, staged_container)
                 self._verify_tree(new_src, staged_container if cfg.get("container_src") else None)
                 host = Path(cfg["host_src"])
-                self._replace_files(new_src, host); replaced = True
+                replaced = True
+                self._replace_files(new_src, host)
                 if cfg.get("container_src"):
                     self._replace_files(new_src, Path(cfg["container_src"]))
                 self._verify_tree(host, cfg.get("container_src"))
