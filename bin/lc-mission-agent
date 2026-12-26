@@ -102,7 +102,16 @@ def prepare_auth(credentials, codex_home):
     finally: os.close(sfd)
     os.chmod(target, 0o600)
 
-def run(stage, work, state, codex, sandbox, network, credentials=None, checks=True):
+def run(stage, work, state, codex, sandbox, network, credentials=None, checks=True,
+        credential_mode='legacy'):
+    if credential_mode not in ('legacy', 'require-isolation'):
+        return 2
+    # This build has no process boundary that keeps auth.json away from tools.
+    # An operator can opt into a fail-closed gate while retaining legacy as the
+    # default for existing lab deployments.
+    if credential_mode == 'require-isolation':
+        print(fail('credential-isolation-unavailable'), file=sys.stderr, flush=True)
+        return 78
     if checks:
         failure = isolation_failure(network=network, env=os.environ, own=os.path.basename(os.path.normpath(state)))
         if failure:
@@ -130,8 +139,10 @@ def main(argv=None):
     p = argparse.ArgumentParser()
     for name in ('stage','work','state','codex','sandbox','network'): p.add_argument('--'+name, required=True)
     p.add_argument('--credentials', default=os.environ.get('CREDENTIALS_DIRECTORY'))
+    p.add_argument('--credential-mode', default=os.environ.get('LC_MISSION_CREDENTIAL_MODE', 'legacy'))
     a = p.parse_args(argv)
     if a.network not in ('offline','network'): return 2
-    return run(a.stage,a.work,a.state,a.codex,a.sandbox,a.network,a.credentials)
+    return run(a.stage,a.work,a.state,a.codex,a.sandbox,a.network,a.credentials,
+               credential_mode=a.credential_mode)
 
 if __name__ == '__main__': sys.exit(main())

@@ -1,5 +1,6 @@
 import importlib.util
 import importlib.machinery
+import contextlib
 import io
 import json
 import os
@@ -144,6 +145,26 @@ class IsolationCheckTests(unittest.TestCase):
             self.assertEqual((home / "auth.json").read_text(), '{"synthetic":true}')
             self.assertEqual((home / "auth.json").stat().st_mode & 0o777, 0o600)
             self.assertEqual(home.stat().st_mode & 0o777, 0o700)
+
+    def test_require_credential_isolation_fails_closed_before_codex(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage, work, state = (root / name for name in ('stage', 'work', 'state'))
+            stage.mkdir(); (stage / '.lc-prompt').write_text('probe')
+            output = io.StringIO()
+            with contextlib.redirect_stderr(output):
+                result = agent.run(str(stage), str(work), str(state), '/no/codex',
+                                   'workspace-write', 'offline', credentials=None,
+                                   checks=False, credential_mode='require-isolation')
+            self.assertEqual(result, 78)
+            self.assertFalse(work.exists())
+            self.assertIn('LC_ISOLATION_FAIL credential-isolation-unavailable', output.getvalue())
+
+    def test_credential_mode_rejects_unknown_value(self):
+        result = agent.run('/missing', '/missing-work', '/missing-state', '/no/codex',
+                           'workspace-write', 'offline', checks=False,
+                           credential_mode='unsafe')
+        self.assertEqual(result, 2)
 
 
 if __name__ == "__main__": unittest.main()
