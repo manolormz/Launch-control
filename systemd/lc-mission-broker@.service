@@ -7,6 +7,7 @@ Type=exec
 User=root
 Group=root
 ExecStart=/opt/launch-control/bin/lc-mission-exec --socket
+Environment=LC_MISSION_CREDENTIAL_MODE=legacy
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
