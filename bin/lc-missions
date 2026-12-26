@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -99,13 +100,57 @@ def minimal_child_env():
 
 def tail(path, limit=TAIL_LIMIT):
     try:
-        with path.open("rb") as f:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) |
+                     getattr(os, "O_NONBLOCK", 0))
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return ""
+        with os.fdopen(fd, "rb") as f:
             f.seek(0, os.SEEK_END)
             size = f.tell()
             f.seek(max(0, size - limit))
             return redact(f.read().decode("utf-8", "replace"))[-limit:]
     except OSError:
         return ""
+
+
+def read_regular(path, limit):
+    """Read a bounded regular file without following its final path component."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) |
+                 getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("no es archivo regular")
+        chunks, remaining = [], limit
+        while remaining:
+            data = os.read(fd, min(1024 * 1024, remaining))
+            if not data:
+                break
+            chunks.append(data)
+            remaining -= len(data)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def write_regular(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) |
+                 getattr(os, "O_NONBLOCK", 0), 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("no es archivo regular")
+        view = memoryview(data)
+        while view:
+            count = os.write(fd, view)
+            view = view[count:]
+    finally:
+        os.close(fd)
+
+
+def isolation_block(code, log_text):
+    reason = next((line[:1000] for line in log_text.splitlines()
+                   if line.startswith("LC_ISOLATION_FAIL ")), None)
+    return ("blocked", reason or "LC_ISOLATION_FAIL código 78") if code == 78 or reason else None
 
 
 def get_id(obj, *names):
@@ -142,7 +187,9 @@ def build_prompt(mission):
 
 def run_process(mission, attempt_n, workdir, worker):
     mid = int(get_id(mission, "mission_id", "id"))
-    minutes = max(1, int(mission.get("max_minutes", 60)))
+    minutes = int(mission.get("max_minutes", 60))
+    if not 5 <= minutes <= 180:
+        raise RuntimeError("max_minutes fuera de rango (5..180)")
     sandbox = mission.get("sandbox")
     if sandbox not in ("read-only", "workspace-write"):
         raise RuntimeError("sandbox ausente o inválido")
@@ -152,10 +199,12 @@ def run_process(mission, attempt_n, workdir, worker):
     # the fixed work root, codex binary and systemd properties itself.
     cmd = [MISSION_EXECUTOR, "run", str(mid), str(attempt_n),
            "network" if mission.get("network") is True else "offline",
-           "worktree" if workdir.parent.name == ".worktrees" else "artifact", sandbox]
+           "worktree" if workdir.parent.name == ".worktrees" else "artifact", sandbox, str(minutes)]
     log_path = workdir / "codex.log"
     child_env = minimal_child_env()
-    with log_path.open("wb") as log:
+    log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) |
+                     getattr(os, "O_NONBLOCK", 0), 0o600)
+    with os.fdopen(log_fd, "wb") as log:
         proc = subprocess.Popen(cmd, cwd=workdir, env=child_env, stdin=subprocess.DEVNULL, stdout=log,
                                 stderr=subprocess.STDOUT, start_new_session=True)
         proc.mission_unit = (mid, attempt_n)
@@ -204,14 +253,24 @@ def run_process(mission, attempt_n, workdir, worker):
     report_path = workdir / "REPORT.md"
     report = ""
     try:
-        report = report_path.read_bytes()[:REPORT_LIMIT].decode("utf-8", "replace")
+        report = read_regular(report_path, REPORT_LIMIT).decode("utf-8", "replace")
     except OSError:
         pass
+    # Validate the optional Codex output with the same no-follow regular-file gate.
+    try:
+        read_regular(workdir / "out.txt", TAIL_LIMIT)
+    except OSError:
+        pass
+    log_tail = tail(log_path)
+    blocked = isolation_block(code, log_tail)
+    if blocked:
+        outcome = "blocked"
+        diagnosis_override = blocked[1]
     diagnosis = diagnosis_override or (report.splitlines()[0][:1000] if report else ("timeout" if outcome == "timeout" else
                   "cancelled" if outcome == "cancelled" else f"codex exit code {code}"))
     if outcome == "ok" and not report:
         outcome, diagnosis = "error", "Falta REPORT.md"
-    return outcome, code, report, diagnosis, tail(log_path)
+    return outcome, code, report, diagnosis, log_tail
 
 
 def kill_group(proc):
@@ -244,15 +303,19 @@ def mission_workdir(mission):
         if previous.is_dir():
             copied = 0
             for src in previous.rglob("*"):
-                if not src.is_file() or src.name in ("codex.log", "out.txt"):
+                try:
+                    source_bytes = read_regular(src, 50 * 1024 * 1024)
+                except OSError:
                     continue
-                size = src.stat().st_size
+                if src.name in ("codex.log", "out.txt"):
+                    continue
+                size = len(source_bytes)
                 if copied + size > 50 * 1024 * 1024:
                     break
                 dst = artifact_dir / src.relative_to(previous)
-                if not dst.exists():
+                if not dst.exists() and not dst.is_symlink():
                     dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, dst)
+                    write_regular(dst, source_bytes)
                     copied += size
     if copied:
         mission["resume_note"] = f"Se copiaron {copied} bytes del intento {n-1}; revisa AVANCE.txt y los demás archivos heredados."
@@ -344,8 +407,11 @@ def dispatch_once(worker=WORKER):
             (artifact_dir / "ANTERIOR.patch").write_bytes(patch.stdout)
         for name in ("REPORT.md", "codex.log", "out.txt"):
             source = wt / name
-            if source.is_file():
-                shutil.copy2(source, artifact_dir / name)
+            try:
+                data = read_regular(source, REPORT_LIMIT if name == "REPORT.md" else 50 * 1024 * 1024)
+            except OSError:
+                continue
+            write_regular(artifact_dir / name, data)
         subprocess.run(["git", "-C", str(base), "worktree", "remove", "--force", str(wt)],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=minimal_child_env(), check=False)
         subprocess.run(["git", "-C", str(base), "worktree", "prune"],

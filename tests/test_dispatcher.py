@@ -101,7 +101,7 @@ elif mode == "sleep":
 
     def launch(self, mission=None, mode="ok", stop=False, cancel=False, state=None):
         mission = mission or {"mission_id": 41, "n": 2, "title": "test", "prompt": "Haz la tarea",
-                              "acceptance": "Debe pasar\\n\\nNota de reintento: cubrir borde", "max_minutes": 1,
+                              "acceptance": "Debe pasar\\n\\nNota de reintento: cubrir borde", "max_minutes": 5,
                               "project": "lab", "requested_by": "test", "sandbox": "workspace-write", "network": False}
         state = state or {"mission": mission, "state": {"attempts": [
             {"n": 1, "diagnosis": "faltó un caso", "log_tail": "error previo"}]}}
@@ -147,8 +147,9 @@ elif mode == "sleep":
         self.assertEqual(int(Path(self.env["TERM_COUNT_FILE"]).read_text()), 3)
 
     def test_timeout_kills_process_group(self):
+        self.env["TIME_SCALE"] = "0.001"
         self.launch(mode="sleep", mission={"mission_id": 41, "n": 3, "prompt": "sleep", "project": "lab", "title": "sleep",
-                    "requested_by": "test", "network": False, "max_minutes": 1, "sandbox": "workspace-write"})
+                    "requested_by": "test", "network": False, "max_minutes": 5, "sandbox": "workspace-write"})
         vals = self.result()
         self.assertEqual(vals[3], "timeout")
         self.assert_child_gone()
@@ -156,7 +157,7 @@ elif mode == "sleep":
     def test_cancel_kills_process_group(self):
         # Trigger cancellation after launch by flipping state once the fake starts.
         self.state.write_text(json.dumps({"mission": {"mission_id": 41, "n": 4, "prompt": "sleep", "project": "lab", "title": "sleep",
-            "requested_by": "test", "network": False, "max_minutes": 1, "sandbox": "workspace-write"}, "state": {}}))
+            "requested_by": "test", "network": False, "max_minutes": 5, "sandbox": "workspace-write"}, "state": {}}))
         workdir = self.root / "missions/m41-a4"
         workdir.mkdir(parents=True, exist_ok=True)
         (workdir / "fake-codex-settings.json").write_text(json.dumps({
