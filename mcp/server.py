@@ -1,5 +1,6 @@
 """Launch Control MCP HTTP transport and typed tool dispatch (stdlib only)."""
 from __future__ import annotations
+import sys
 import hashlib,hmac,json,time,re
 from collections import defaultdict,deque
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
@@ -204,8 +205,8 @@ def make_handler(app,oauth=None,allow_static=False,clock=None,body_limit=65536):
   def do_GET(self):
    path=self._local()
    if path=='/healthz':self._json(200,{'ok':True});return
-   if oauth and path in ('/.well-known/oauth-protected-resource','/.well-known/oauth-protected-resource/lc-mcp'):self._json(200,oauth.resource_metadata);return
-   if oauth and path in ('/.well-known/oauth-authorization-server','/.well-known/oauth-authorization-server/lc-mcp'):self._json(200,oauth.server_metadata);return
+   if oauth and (path=='/.well-known/oauth-protected-resource' or path.startswith('/.well-known/oauth-protected-resource/') or path=='/mcp/.well-known/oauth-protected-resource'):self._json(200,oauth.resource_metadata);return
+   if oauth and (path in ('/.well-known/oauth-authorization-server','/.well-known/openid-configuration') or path.startswith(('/.well-known/oauth-authorization-server/','/.well-known/openid-configuration/'))):self._json(200,oauth.server_metadata);return
    if oauth and path=='/authorize':
     try:
      params={k:v[0] for k,v in parse_qs(urlparse(self.path).query).items()}; csrf=oauth.begin(params,self.client_address[0])
@@ -215,7 +216,10 @@ def make_handler(app,oauth=None,allow_static=False,clock=None,body_limit=65536):
     return
    if path=='/mcp':self.send_response(405);self.send_header('Allow','POST');self.end_headers();return
    self.send_error(404)
-  def log_message(self,*a): pass
+  def log_message(self,fmt,*a):
+   # Solo método, ruta sin query y estado; nunca cabeceras ni cuerpos.
+   try: sys.stderr.write('acceso %s %s %s\n'%(self.command,urlparse(self.path).path[:120],a[1] if len(a)>1 else '-')); sys.stderr.flush()
+   except Exception: pass
  return Handler
 
 def serve(host,port,app,oauth=None): ThreadingHTTPServer((host,port),make_handler(app,oauth)).serve_forever()

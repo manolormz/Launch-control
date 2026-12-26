@@ -1,5 +1,6 @@
 """OAuth server with durable-store interface and process-independent signed CSRF state."""
 from __future__ import annotations
+from urllib.parse import quote
 import base64, hashlib, hmac, json, os, secrets, time
 from dataclasses import dataclass
 from urllib.parse import urlparse
@@ -63,7 +64,7 @@ class OAuthServer:
     @property
     def resource_metadata(self):return {'resource':self.base+'/mcp','authorization_servers':[self.base],'bearer_methods_supported':['header']}
     @property
-    def server_metadata(self):return {'issuer':self.base,'authorization_endpoint':self.base+'/authorize','token_endpoint':self.base+'/token','registration_endpoint':self.base+'/register','response_types_supported':['code'],'grant_types_supported':['authorization_code','refresh_token'],'code_challenge_methods_supported':['S256'],'token_endpoint_auth_methods_supported':['none'],'client_id_metadata_document_supported':False}
+    def server_metadata(self):return {'issuer':self.base,'authorization_endpoint':self.base+'/authorize','token_endpoint':self.base+'/token','registration_endpoint':self.base+'/register','response_types_supported':['code'],'grant_types_supported':['authorization_code','refresh_token'],'code_challenge_methods_supported':['S256'],'authorization_response_iss_parameter_supported':True,'token_endpoint_auth_methods_supported':['none'],'client_id_metadata_document_supported':False}
     def _key(self):return self.state_key.encode() if isinstance(self.state_key,str) else self.state_key
     def register(self,data):
         redirects=data.get('redirect_uris') if isinstance(data,dict) else None
@@ -96,7 +97,7 @@ class OAuthServer:
         op=self.store.operator(operator_token)
         if not op:raise ValueError('access_denied')
         q=p['p'];code=secrets.token_urlsafe(32);self.store.create_code(sha256(code),Grant(q['client_id'],q['redirect_uri'],q['code_challenge'],op,now+60))
-        return q['redirect_uri']+('&' if '?' in q['redirect_uri'] else '?')+'code='+code+('&state='+q['state'] if q.get('state') else '')
+        return q['redirect_uri']+('&' if '?' in q['redirect_uri'] else '?')+'iss='+quote(self.base,safe='')+'&code='+code+('&state='+quote(q['state'],safe='') if q.get('state') else '')
     def token(self,data):
         now=self.clock();access,refresh=secrets.token_urlsafe(32),secrets.token_urlsafe(40);ah,rh=sha256(access),sha256(refresh)
         if data.get('grant_type')=='authorization_code':
