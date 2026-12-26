@@ -196,19 +196,21 @@ class MCPApplication:
 
 
 def make_handler(app: MCPApplication, oauth: OAuthServer | None = None, allow_static: bool = False) -> type[BaseHTTPRequestHandler]:
+    limiter = {}
     class Handler(BaseHTTPRequestHandler):
         server_version = "lc-mcp/0.1"
         def do_POST(self):
             path = urlparse(self.path).path
-            if oauth and path == oauth.prefix + "/register":
+            local_path = path[len(oauth.prefix):] if oauth and oauth.prefix and path.startswith(oauth.prefix + "/") else path
+            if oauth and local_path == "/register":
                 try: self._json(201, oauth.register(self._body()))
                 except ValueError as exc: self._oauth_error(str(exc))
                 return
-            if oauth and path == oauth.prefix + "/token":
+            if oauth and local_path == "/token":
                 try: self._json(200, oauth.token(self._body()))
                 except ValueError as exc: self._oauth_error(str(exc))
                 return
-            if oauth and path == oauth.prefix + "/authorize":
+            if oauth and local_path == "/authorize":
                 try:
                     form = self._body(form=True)
                     dest = oauth.authorize_post(form.get("csrf", ""), form.get("operator_token", ""))
@@ -225,6 +227,12 @@ def make_handler(app: MCPApplication, oauth: OAuthServer | None = None, allow_st
                 self.send_response(401); challenge = 'Bearer'
                 if oauth: challenge += ', resource_metadata="' + oauth.base + '/.well-known/oauth-protected-resource"'
                 self.send_header("WWW-Authenticate", challenge); self.end_headers(); return
+            now = __import__("time").monotonic()
+            identity = (operator, self.client_address[0])
+            events = [t for t in limiter.get(identity, []) if now - t < 60]
+            if len(events) >= 60:
+                self.send_response(429); self.send_header("Retry-After", "60"); self.end_headers(); return
+            events.append(now); limiter[identity] = events
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 if length < 1 or length > 65536:
@@ -266,18 +274,19 @@ def make_handler(app: MCPApplication, oauth: OAuthServer | None = None, allow_st
             data = ("<!doctype html><meta charset=utf-8><title>Launch Control</title><p>"+escape(message)+"</p>").encode()
             self.send_response(status); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(data))); self._security(); self.end_headers(); self.wfile.write(data)
         def _security(self):
-            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'")
-            self.send_header("X-Content-Type-Options", "nosniff"); self.send_header("Referrer-Policy", "no-referrer"); self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+            self.send_header("X-Frame-Options", "DENY"); self.send_header("X-Content-Type-Options", "nosniff"); self.send_header("Referrer-Policy", "no-referrer"); self.send_header("Cache-Control", "no-store")
         def do_GET(self):
             if not oauth: self.send_error(404); return
             path = urlparse(self.path).path
-            if path == oauth.prefix + "/.well-known/oauth-protected-resource": self._json(200, oauth.resource_metadata); return
-            if path == oauth.prefix + "/.well-known/oauth-authorization-server": self._json(200, oauth.server_metadata); return
-            if path == oauth.prefix + "/authorize":
+            local_path = path[len(oauth.prefix):] if oauth.prefix and path.startswith(oauth.prefix + "/") else path
+            if local_path == "/.well-known/oauth-protected-resource": self._json(200, oauth.resource_metadata); return
+            if local_path == "/.well-known/oauth-authorization-server": self._json(200, oauth.server_metadata); return
+            if local_path == "/authorize":
                 try:
                     q = {k:v[0] for k,v in parse_qs(urlparse(self.path).query).items()}
                     csrf = oauth.begin(q, self.client_address[0])
-                    body = ('<!doctype html><meta charset=utf-8><title>Launch Control</title><h1>Autorizar MCP</h1><form method="post" action="'+oauth.prefix+'/authorize"><input type="hidden" name="csrf" value="'+escape(csrf, quote=True)+'"><label>Token personal <input type="password" name="operator_token" required autocomplete="off"></label><button>Autorizar</button></form>').encode()
+                    body = ('<!doctype html><meta charset=utf-8><title>Launch Control MCP</title><h1>Autorizar Launch Control MCP</h1><p>Servidor MCP remoto de Launch Control.</p><form method="post" action="'+oauth.prefix+'/authorize"><input type="hidden" name="csrf" value="'+escape(csrf, quote=True)+'"><label>Token personal <input type="password" name="operator_token" required autocomplete="off"></label><button>Autorizar</button></form>').encode()
                     self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(body))); self._security(); self.end_headers(); self.wfile.write(body)
                 except ValueError: self._html(400, "Solicitud no válida")
                 return

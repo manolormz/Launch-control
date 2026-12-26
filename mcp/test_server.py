@@ -5,6 +5,7 @@ from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 
 from server import FixedExecutor, MCPApplication, MemoryStore, PsqlStore, make_handler, token_digest
+from oauth import MemoryOAuthStore, OAuthServer
 
 
 class FakeExecutor(FixedExecutor):
@@ -92,6 +93,29 @@ class MCPTests(unittest.TestCase):
         tools = json.loads(body)["result"]["tools"]
         self.assertEqual(len(tools), 13)
         self.assertEqual(sum(bool(t["annotations"]["readOnlyHint"]) for t in tools), 10)
+
+    def test_oauth_authorization_page_has_password_and_security_headers(self):
+        state = MemoryOAuthStore(); state.operator_check = self.store.authenticate
+        state.operator_check_for_id = lambda operator: operator in self.store.token_hashes
+        oauth = OAuthServer(state, "https://example.test/lc-mcp")
+        client = oauth.register({"redirect_uris": ["https://chatgpt.com/connector_platform_oauth_redirect"]})["client_id"]
+        import base64, hashlib, urllib.parse
+        verifier = "z" * 43
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+        query = urllib.parse.urlencode({"client_id": client, "redirect_uri": "https://chatgpt.com/connector_platform_oauth_redirect", "code_challenge": challenge, "code_challenge_method": "S256"})
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app, oauth))
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True); thread.start()
+        try:
+            conn = HTTPConnection("127.0.0.1", httpd.server_address[1]); conn.request("GET", "/lc-mcp/authorize?" + query)
+            response = conn.getresponse(); body = response.read().decode()
+            self.assertEqual(response.status, 200); self.assertIn('type="password"', body)
+            self.assertIn("Launch Control MCP", body)
+            self.assertEqual(response.getheader("Cache-Control"), "no-store")
+            self.assertIn("frame-ancestors 'none'", response.getheader("Content-Security-Policy"))
+            self.assertEqual(response.getheader("X-Frame-Options"), "DENY")
+            conn.close()
+        finally:
+            httpd.shutdown(); httpd.server_close(); thread.join()
 
 
 if __name__ == "__main__": unittest.main()

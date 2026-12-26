@@ -32,5 +32,25 @@ class OAuthTests(unittest.TestCase):
   with self.assertRaises(ValueError): self.o.token({"grant_type":"authorization_code","code":code,"client_id":self.client,"redirect_uri":"https://chatgpt.com/connector_platform_oauth_redirect","code_verifier":self.verifier})
   for _ in range(10): self.o.begin({"client_id":self.client,"redirect_uri":"https://chatgpt.com/connector_platform_oauth_redirect","code_challenge":self.challenge,"code_challenge_method":"S256"},"127.0.0.9")
   with self.assertRaises(ValueError): self.o.begin({"client_id":self.client,"redirect_uri":"https://chatgpt.com/connector_platform_oauth_redirect","code_challenge":self.challenge,"code_challenge_method":"S256"},"127.0.0.9")
+ def test_csrf_is_single_use_and_operator_deactivation_revokes_refresh(self):
+  csrf=self.o.begin({"client_id":self.client,"redirect_uri":"https://chatgpt.com/connector_platform_oauth_redirect","code_challenge":self.challenge,"code_challenge_method":"S256"},"127.0.0.8")
+  redirect=self.o.authorize_post(csrf,"personal")
+  self.assertIn("code=",redirect)
+  with self.assertRaises(ValueError): self.o.authorize_post(csrf,"personal")
+  code=redirect.split("code=",1)[1]
+  tok=self.o.token({"grant_type":"authorization_code","code":code,"client_id":self.client,"redirect_uri":"https://chatgpt.com/connector_platform_oauth_redirect","code_verifier":self.verifier})
+  self.s.operator_check_for_id=lambda _:False
+  self.assertIsNone(self.o.authenticate(tok["access_token"]))
+  with self.assertRaises(ValueError): self.o.token({"grant_type":"refresh_token","refresh_token":tok["refresh_token"],"client_id":self.client})
+ def test_registration_limit_and_redirect_domain_allowlist(self):
+  limited=OAuthServer(MemoryOAuthStore(),"https://example.test/lc-mcp",max_clients=1,clock=lambda:self.now)
+  limited.register({"redirect_uris":["https://chatgpt.com/connector_platform_oauth_redirect"]})
+  with self.assertRaises(ValueError): limited.register({"redirect_uris":["https://claude.ai/callback"]})
+  with self.assertRaises(ValueError): self.o.register({"redirect_uris":["https://chatgpt.com.evil.test/cb"]})
+ def test_errors_never_include_credentials_or_hashes(self):
+  token="personal"; digest=hashlib.sha256(token.encode()).hexdigest()
+  with self.assertRaises(ValueError) as caught: self.o.authorize_post("missing",token)
+  self.assertNotIn(token,str(caught.exception)); self.assertNotIn(digest,str(caught.exception))
+  self.assertNotIn(token,repr(self.s.__dict__)); self.assertNotIn(digest,repr(self.s.__dict__))
 
 if __name__=="__main__": unittest.main()
