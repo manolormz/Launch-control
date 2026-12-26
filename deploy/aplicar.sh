@@ -40,7 +40,11 @@ install -D -m 0644 "$UNIT_SRC" "$UNIT_DST"
 install -D -m 0755 "$BROKER_SRC" "$BROKER_DST"
 install -D -m 0755 "$CLIENT_SRC" "$CLIENT_DST"
 install -D -m 0755 "$AGENT_SRC" "$AGENT_DST"
-install -D -m 0755 "$CODEX_SRC" "$CODEX_DST"
+# Codex necesita su paquete completo (codex-code-mode-host, codex-exec-server), no solo el binario.
+rm -rf /usr/local/libexec/lc-mission-pkg
+cp -aL "$(dirname "$(dirname "$(readlink -f "$CODEX_SRC")")")" /usr/local/libexec/lc-mission-pkg
+chown -R root:root /usr/local/libexec/lc-mission-pkg; chmod -R go+rX,go-w /usr/local/libexec/lc-mission-pkg
+install -d -m 0700 /var/lib/private /var/lib/private/lc-mission-run
 install -D -m 0644 "$ROOT/systemd/lc-mission-broker.socket" /etc/systemd/system/lc-mission-broker.socket
 install -D -m 0644 "$ROOT/systemd/lc-mission-broker@.service" /etc/systemd/system/lc-mission-broker@.service
 install -d -o lc-mission -g lc-mission -m 0700 /var/lib/lc-mission/work

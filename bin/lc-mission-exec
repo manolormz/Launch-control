@@ -6,7 +6,7 @@ from pathlib import Path
 SOURCE = Path('/home/atalaya/missions')
 PRIVATE_ROOT = Path('/var/lib/private/lc-mission-run')
 AUTH = Path('/home/atalaya/.codex/auth.json')
-DEST_CODEX = '/usr/local/libexec/lc-mission/codex'
+DEST_CODEX = '/usr/local/libexec/lc-mission-pkg/bin/codex'
 AGENT = '/usr/local/libexec/lc-mission-agent'
 MAX_FILE = 10 * 1024 * 1024
 MAX_TOTAL = 50 * 1024 * 1024
@@ -168,6 +168,7 @@ def main(argv):
     staged = state / 'input'
     staged.mkdir(mode=0o700)
     safe_copy(src, staged)
+    netprops = (['--property=IPAddressDeny=any'] + api_allow_args()) if argv[4] == 'offline' else ['--property=IPAddressDeny=any', '--property=IPAddressAllow=any']
     # Prompt and input become owned by the unit's dynamic UID through StateDirectory.
     unitargs = ['/usr/bin/systemd-run', '--system', '--wait', '--pipe', '--collect', '--quiet', '--unit=' + unit,
       '--property=DynamicUser=yes', '--property=StateDirectory=lc-mission-run/' + ident,
@@ -175,25 +176,30 @@ def main(argv):
       '--property=NoNewPrivileges=yes', '--property=ProtectSystem=strict', '--property=ProtectHome=yes',
       '--property=PrivateTmp=yes', '--property=PrivateDevices=yes', '--property=SupplementaryGroups=',
       '--property=InaccessiblePaths=/etc/launch-control /home/atalaya /opt /mnt -/srv /var/run/docker.sock -/run/containerd -/run/docker -/run/dbus/system_bus_socket /run/lc-mission-broker.sock',
-      '--property=ProtectProc=invisible', '--property=ProcSubset=pid',
+      '--property=ProtectProc=invisible',
       '--property=LoadCredential=auth.json:' + str(AUTH),
       '--property=MemoryMax=2G', '--property=CPUQuota=200%', '--property=TasksMax=128',
       '--property=RuntimeMaxSec=' + str(duration), '--property=KillMode=control-group',
-      '--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6', '--property=RestrictNamespaces=yes',
+      '--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK', '--property=RestrictNamespaces=user mnt pid net ipc uts',
       '--property=ProtectKernelTunables=yes', '--property=ProtectKernelModules=yes', '--property=ProtectControlGroups=yes',
       '--property=RestrictSUIDSGID=yes', '--property=LockPersonality=yes', '--property=CapabilityBoundingSet=',
-      '--property=UMask=0077', '--setenv=HOME=/var/lib/lc-mission-run/' + ident,
+      '--property=UMask=0077'] + netprops + ['--setenv=HOME=/var/lib/lc-mission-run/' + ident,
       '--setenv=CODEX_HOME=/var/lib/lc-mission-run/' + ident + '/codex-home',
       AGENT, '--stage', '/var/lib/lc-mission-run/' + ident + '/input', '--work', '/var/lib/lc-mission-run/' + ident + '/work',
       '--state', '/var/lib/lc-mission-run/' + ident, '--codex', DEST_CODEX, '--sandbox', argv[6], '--network', argv[4]]
-    if argv[4] == 'offline': unitargs += ['--property=IPAddressDeny=any'] + api_allow_args()
-    else: unitargs += ['--property=IPAddressDeny=any', '--property=IPAddressAllow=any']
     result = subprocess.run(unitargs, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
     work = state / 'work'
     if work.is_dir() and not work.is_symlink():
         try: write_regular_nofollow(work / 'codex.log', (result.stdout or b'')[:MAX_FILE])
         except (OSError, ValueError): pass
         collect_results(work, src)
+    else:
+        # La unidad no llegó a crear su carpeta (p. ej. bloqueo previo): devolver al menos la bitácora.
+        try:
+            out = src / 'codex.log'
+            write_regular_nofollow(out, (result.stdout or b'')[:MAX_FILE])
+            st = os.stat(src, follow_symlinks=False); os.chown(out, st.st_uid, st.st_gid, follow_symlinks=False)
+        except (OSError, ValueError): pass
     shutil.rmtree(state, ignore_errors=True)
     return result.returncode
 

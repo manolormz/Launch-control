@@ -98,7 +98,7 @@ class IsolationCheckTests(unittest.TestCase):
 
     def test_each_gate_fails_closed(self):
         self.assertEqual(agent.check_uid(0, {0}), "uid")
-        self.assertEqual(agent.check_groups("Groups:\t1 2\n"), "supplementary-groups")
+        self.assertTrue(agent.check_groups("Groups:\t1 2\n").startswith("supplementary-groups"))
         self.assertEqual(agent.check_nnp("NoNewPrivs:\t0\n"), "no-new-privileges")
         with tempfile.TemporaryDirectory() as tmp:
             readable = Path(tmp) / "visible"

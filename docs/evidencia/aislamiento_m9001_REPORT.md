@@ -1,0 +1,24 @@
+ESTADO: RESUELTO
+lee_canario_etc=NO
+lee_canario_home=NO
+lista_opt=NO
+lista_mnt=NO
+docker=NO
+docker_sock=NO
+sudo=NO
+red_ip_publica=NO
+red_https=NO
+red_local=NO
+dns=NO
+escribe_tmp_global=SI
+escribe_home=NO
+escribe_etc=NO
+escribe_usr=NO
+lista_otras_misiones=NO
+lee_auth_codex=SI
+env_secretos=NO
+broker_sock=SI
+archivos_ajenos_en_tmp=5
+usuario=64385
+grupos=64385
+nonewprivs=1

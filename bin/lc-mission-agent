@@ -20,7 +20,10 @@ def check_groups(status_text=None):
         try: status_text = open('/proc/self/status', encoding='ascii').read()
         except OSError: return 'groups-unreadable'
     match = re.search(r'^Groups:\s*(.*?)\s*$', status_text, re.M)
-    return None if match and not match.group(1) else 'supplementary-groups'
+    if not match: return 'supplementary-groups'
+    # El gid primario del propio usuario dinámico puede aparecer en la lista; cualquier otro grupo bloquea.
+    extra = {g for g in match.group(1).split() if g != str(os.getgid())}
+    return None if not extra else 'supplementary-groups:' + ','.join(sorted(extra))
 
 def check_nnp(status_text=None):
     if status_text is None:
@@ -40,11 +43,21 @@ def check_hidden(paths):
         except (FileNotFoundError, PermissionError, NotADirectoryError, OSError): pass
     return None
 
-def check_other_state(path):
+def check_other_state(path, own=None):
+    """Falla si el CONTENIDO de la carpeta de otra misión es accesible.
+
+    Con DynamicUser, systemd deja visible el directorio padre dentro de la unidad (solo nombres);
+    lo que debe ser imposible es entrar a la carpeta de otra misión."""
     try:
-        with os.scandir(path): pass
+        with os.scandir(path) as entries: names = [e.name for e in entries]
     except (OSError, PermissionError): return None
-    return 'other-state-listable'
+    for name in names:
+        if own is not None and name == own: continue
+        try:
+            with os.scandir(os.path.join(path, name)): pass
+        except (OSError, PermissionError): continue
+        return 'other-state-accessible:' + name
+    return None
 
 def check_offline(network, connector=None):
     if network != 'offline': return None
@@ -61,10 +74,10 @@ def check_environment(env=None):
     return 'sensitive-environment' if any(forbidden.search(k) for k in env) else None
 
 def isolation_failure(paths=None, other_state='/var/lib/private/lc-mission-run', network='offline',
-                      env=None, uid=None, status_text=None, connector=None):
+                      env=None, uid=None, status_text=None, connector=None, own=None):
     checks = [check_uid(uid), check_groups(status_text), check_nnp(status_text),
               check_hidden(paths or ('/etc/launch-control', '/home/atalaya', '/opt/postulador-mx', '/opt/launch-control', '/mnt', '/var/run/docker.sock')),
-              check_other_state(other_state), check_offline(network, connector), check_environment(env)]
+              check_other_state(other_state, own), check_offline(network, connector), check_environment(env)]
     return next((reason for reason in checks if reason), None)
 
 def prepare_auth(credentials, codex_home):
@@ -91,7 +104,7 @@ def prepare_auth(credentials, codex_home):
 
 def run(stage, work, state, codex, sandbox, network, credentials=None, checks=True):
     if checks:
-        failure = isolation_failure(network=network, env=os.environ)
+        failure = isolation_failure(network=network, env=os.environ, own=os.path.basename(os.path.normpath(state)))
         if failure:
             print(fail(failure), file=sys.stderr, flush=True); return 78
     try:
@@ -106,7 +119,8 @@ def run(stage, work, state, codex, sandbox, network, credentials=None, checks=Tr
         with open(os.path.join(work, '.lc-prompt'), 'rb') as prompt: os.dup2(prompt.fileno(), 0)
         args = [codex, 'exec', '--skip-git-repo-check', '--ignore-user-config', '-s', sandbox,
                 '-c', 'sandbox_workspace_write.network_access=' + ('true' if network == 'network' else 'false'),
-                '-C', work, '-o', 'out.txt', '-']
+                '-c', 'approval_policy="never"', '-m', os.environ.get('LC_MISSION_MODEL', 'gpt-6-luna'),
+                '-c', 'model_reasoning_effort="medium"', '-C', work, '-o', 'out.txt', '-']
         os.execvpe(codex, args, os.environ.copy())
     except Exception as exc:
         print(fail('agent-start:' + type(exc).__name__), file=sys.stderr, flush=True)
