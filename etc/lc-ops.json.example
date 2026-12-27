@@ -1,0 +1,27 @@
+{
+  "approval": {"deploy": "none", "rollback": "none", "restart": "none"},
+  "applications_file": "/opt/postulador-mx/data/postulaciones.jsonl",
+  "repos": {
+    "postulador-mx": {
+      "id": "postulador-mx",
+      "checkout": "/home/atalaya/claude/postulador-mx",
+      "git_env": {"HOME": "/home/atalaya", "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
+      "branch": "main",
+      "docker_deploy": true,
+      "deployed_file": "/opt/postulador-mx/DEPLOYED",
+      "host_src": "/opt/postulador-mx/src",
+      "container_id": "postulador-mx",
+      "container_src": "/app/src",
+      "backup_dir": "/var/lib/lc-ops-backups",
+      "state_dir": "/var/lib/lc-ops",
+      "test_commands": ["test/workday-limits.test.js", "test/workday-queue-progress.test.js"]
+    }
+  },
+  "containers": {
+    "postulador-mx": {"name": "postulador-mx-postulador-1", "host_deployed": "/opt/postulador-mx/DEPLOYED"}
+  },
+  "services": {
+    "lc-missions.service": {}, "lc-mission-broker.socket": {}, "lc-bot.service": {},
+    "lc-notify.service": {}, "lc-breaker.service": {}, "lc-budget.service": {}, "caddy.service": {}
+  }
+}

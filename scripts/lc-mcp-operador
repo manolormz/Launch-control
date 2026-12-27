@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Manage MCP operators. Token plaintext is emitted once; SQL is fixed and parameterized."""
+import argparse
+import hashlib
+import os
+import re
+import secrets
+import subprocess
+import sys
+
+NAME = re.compile(r"^[A-Za-z0-9_.@-]{1,64}$")
+SCOPE = re.compile(r"^(\*|[a-z][a-z0-9_-]{0,31})$")
+OP = re.compile(r"^(\*|[a-z][a-z0-9_.-]{0,47})$")
+
+def main(argv=None, runner=subprocess.run):
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest="action", required=True)
+    alta = sub.add_parser("alta"); alta.add_argument("operador"); alta.add_argument("tipo", choices=("owner", "operador", "consulta"))
+    rotar = sub.add_parser("rotar"); rotar.add_argument("operador")
+    baja = sub.add_parser("baja"); baja.add_argument("operador")
+    perm = sub.add_parser("permiso"); perm.add_argument("operador"); perm.add_argument("proyecto"); perm.add_argument("operacion"); perm.add_argument("quitar", nargs="?", choices=("quitar",))
+    sub.add_parser("listar")
+    a = p.parse_args(argv)
+    url = os.environ.get("STORE_URL")
+    if not url: p.error("STORE_URL requerido (cárguelo desde /etc/launch-control/store.env)")
+    if a.action != "listar" and not NAME.fullmatch(a.operador): p.error("operador inválido")
+    args = ["/usr/bin/psql", url, "-X", "-qAt", "-v", "ON_ERROR_STOP=1"]
+    sql = ""
+    vars = []
+    if a.action == "listar":
+        sql = "SELECT operator_id || E'\\t' || CASE WHEN active THEN 'activo' ELSE 'revocado' END FROM launch_control.mcp_operators ORDER BY operator_id"
+    elif a.action in ("alta", "rotar"):
+        token = secrets.token_hex(32)
+        digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+        vars = ["op=" + a.operador, "digest=" + digest]
+        sql = "BEGIN; INSERT INTO launch_control.mcp_operators(operator_id,token_hash,active,revoked_at) VALUES (:'op',:'digest',true,NULL) ON CONFLICT(operator_id) DO UPDATE SET token_hash=excluded.token_hash,active=true,revoked_at=NULL; UPDATE launch_control.mcp_oauth_tokens SET revoked_at=now() WHERE operator_id=:'op'; DELETE FROM launch_control.mcp_oauth_codes WHERE operator_id=:'op'; COMMIT"
+    elif a.action == "baja":
+        vars = ["op=" + a.operador]
+        sql = "BEGIN; UPDATE launch_control.mcp_operators SET active=false,revoked_at=now() WHERE operator_id=:'op'; UPDATE launch_control.mcp_oauth_tokens SET revoked_at=now() WHERE operator_id=:'op'; DELETE FROM launch_control.mcp_oauth_codes WHERE operator_id=:'op'; COMMIT"
+    elif a.action == "permiso":
+        if not SCOPE.fullmatch(a.proyecto) or not OP.fullmatch(a.operacion): p.error("proyecto/operación inválidos")
+        vars = ["op=" + a.operador, "project=" + a.proyecto, "operation=" + a.operacion]
+        if a.quitar:
+            sql = "UPDATE launch_control.mcp_grants SET active=false WHERE operator_id=:'op' AND project=:'project' AND operation=:'operation'"
+        else:
+            sql = "INSERT INTO launch_control.mcp_grants(operator_id,project,operation,active) VALUES (:'op',:'project',:'operation',true) ON CONFLICT(operator_id,project,operation) DO UPDATE SET active=true"
+    for v in vars: args += ["-v", v]
+    args += ["-f", "-"]  # psql no interpola variables con -c
+    # Password-bearing DB URL is passed as argv by psql's documented interface, never logged.
+    try:
+        runner(args, input=sql, check=True, capture_output=True, text=True, timeout=30, shell=False)
+    except Exception:
+        p.exit(1, "lc-mcp-operador: psql falló; se omiten detalles para proteger STORE_URL\n")
+    if a.action in ("alta", "rotar"): sys.stdout.write(token + "\n")
+
+if __name__ == "__main__": main()
